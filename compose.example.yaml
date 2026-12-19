@@ -1,0 +1,21 @@
+services:
+  wechat-muse-bridge:
+    build:
+      context: .
+    image: wechat-muse-bridge:local
+    container_name: wechat-muse-bridge
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    # Host networking makes http://127.0.0.1:8765 available on the Docker host.
+    # The service still binds only to loopback.
+    network_mode: host
+    volumes:
+      - ./data:/data
+
+    # Bridge-network alternative: remove network_mode, then add explicit DNS.
+    # Do not publish port 8765; /push is intentionally loopback-only.
+    # dns:
+    #   - 223.5.5.5
+    #   - 1.1.1.1

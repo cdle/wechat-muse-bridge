@@ -1,0 +1,579 @@
+# wechat-muse-bridge
+
+**English** | [简体中文](README.zh-CN.md)
+
+`wechat-muse-bridge` is a single-process Python `asyncio` bridge between WeChat
+iLink and a fixed Muse conversation. WeChat messages enter the Muse session as
+native user messages, and Muse replies are delivered back to WeChat. The Muse
+app and WeChat share the same conversation history.
+
+The bridge supports three Muse identity modes:
+
+| Mode | Best for | Identity |
+|---|---|---|
+| `web` | Most users; no Bluetooth required | Browser-exported `muse.ai` cookies |
+| `dual` | Existing gadget users who want reliable generated-media delivery | Gadget primary, cookies as media fallback |
+| `gadget` | Users who prefer official device pairing | Official Muse gadget pairing credentials |
+
+This is an unofficial community project. It is not affiliated with or endorsed
+by Tencent or Meta. Muse web endpoints and WeChat iLink behavior can change.
+
+> **Security first:** `cookies-muse.txt` grants the same access as your logged-in
+> Muse account. WeChat login state and gadget credentials are equally sensitive.
+> Never commit, paste, publish, or share these files or values. This repository
+> contains no real credentials.
+
+## Quick start: web cookies mode (no Bluetooth)
+
+This is the shortest path for a new user. It needs Docker and a browser session
+on `muse.ai`; it does not need Bluetooth, BlueZ, or Muse device pairing.
+
+### 1. Prepare the repository
+
+Use the repository in any directory. Copy the two examples:
+
+```sh
+cp .env.example .env
+cp compose.example.yaml compose.yaml
+mkdir -p data
+chmod 700 data
+```
+
+`compose.yaml`, `.env`, and everything under `data/` are ignored by Git.
+
+### 2. Export Muse cookies
+
+1. Open <https://muse.ai> in a private window of a trusted browser, sign in, and
+   open a conversation once so the current VM is loaded.
+2. Install a trustworthy local Netscape cookies exporter, such as
+   “Get cookies.txt LOCALLY”. Check the extension's permissions and source. Do
+   not use an online converter that uploads cookies to a server.
+3. Export the current `muse.ai` cookies. Keep only these domains:
+   - `muse.ai`, `.muse.ai`
+   - `hatch.metaaivm.com`, `.hatch.metaaivm.com`
+
+   Preserve the 7 tab-separated fields and the `#HttpOnly_` prefix. Do not
+   convert the file to JSON.
+
+   Do not “normalize” every line to `.muse.ai TRUE`: cookies without a leading
+   dot are single-host cookies, while domain cookies have a leading dot. They
+   behave differently when rotated or deleted. The bridge can safely repair the
+   `__Host-*` prefix to a single-host cookie, but it cannot reconstruct the
+   original scope of other cookies after an export tool has flattened them. If
+   the service still rejects the session, export the cookies again without
+   rewriting their domains.
+4. Save the file as `data/cookies-muse.txt`. The container path is
+   `/data/cookies-muse.txt`. The file must be writable because the bridge
+   rotates expiring cookies.
+
+On a normal Linux host, give the default container user access:
+
+```sh
+chmod 600 data/cookies-muse.txt
+sudo chown -R 10001:10001 data
+```
+
+The image runs as UID/GID `10001` (`bridge`). If you use rootless Docker or a
+custom `--user`, adjust ownership accordingly.
+
+### 3. Configure `.env`
+
+Set at least:
+
+```dotenv
+BRIDGE_STATE_DIR=/data
+MUSE_BACKEND=web
+MUSE_SESSION_ID=replace-with-your-muse-session-id
+MUSE_WEB_COOKIE_FILE=/data/cookies-muse.txt
+MUSE_WEB_KEEPALIVE_S=600
+WECHAT_OWNER_IDS=
+```
+
+`MUSE_SESSION_ID` is required. It is the fixed Muse conversation ID that the
+bridge sends to and receives from; the bridge never creates a new conversation.
+This value is not a secret credential, but treat your own conversation metadata
+as private.
+
+Leave `WECHAT_OWNER_IDS` empty only for the QR-login step. The login command
+prints the WeChat iLink user ID to put there.
+
+### 4. Build, log in to WeChat, and start
+
+With the example compose file copied to `compose.yaml`:
+
+```sh
+docker compose build
+docker compose run --rm wechat-muse-bridge login
+docker compose up -d
+docker compose logs -f wechat-muse-bridge
+```
+
+Scan the terminal QR code with WeChat. The login command saves the WeChat
+session under `data/wechat/session.json` (mode `0600`) and prints an
+`ilink_user_id`. Put that ID in `WECHAT_OWNER_IDS` in `.env`, then recreate the
+service if necessary:
+
+```sh
+docker compose up -d --force-recreate
+```
+
+Send “hello” from the whitelisted WeChat account. A working path should show:
+
+1. `muse_backend=web` and a connected Muse session in the logs; no cookie or
+   token values are printed.
+2. The reply in WeChat and the same user/assistant messages in the fixed Muse
+   conversation.
+3. A healthy loopback endpoint:
+
+   ```sh
+   curl http://127.0.0.1:8765/health
+   ```
+
+4. After the 600-second keepalive window, a log containing `cookies rotated`,
+   `updated_names`, `removed_names`, and `ignored_removal_names`. Do not search
+   for or print cookie values.
+
+### Networking and DNS
+
+`compose.example.yaml` uses host networking so a local reminder or automation
+script can call `http://127.0.0.1:8765/push`. The service itself still binds only
+to `127.0.0.1`; host networking does not make it reachable on the LAN.
+
+If `/push` is not needed from the host, bridge networking is also valid. Do not
+publish port 8765: the push server is intentionally loopback-only. On Docker
+networks where DNS lookups are slow, configure explicit resolvers. Some
+deployments have seen multi-second delays in Docker's embedded DNS, which delays
+outbound API calls and typing:
+
+```yaml
+services:
+  wechat-muse-bridge:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    dns:
+      - 223.5.5.5
+      - 1.1.1.1
+```
+
+With `docker run`, the equivalent is `--dns 223.5.5.5 --dns 1.1.1.1`. Do not add
+`-p/ports` for `8765`.
+
+### Cookie lifecycle and troubleshooting
+
+The bridge uses only `muse.ai` and hatch cookies, checks file permissions, and
+keeps a 600-second session refresh loop. It writes rotated cookies atomically to
+the configured file with mode `0600`. Only one bridge process should write a
+given cookie file.
+
+Important log signals:
+
+- `Muse web cookies rotated (updated=..., removed=...); updated_names=...
+  removed_names=... removal_headers=... ignored_removal_names=...
+  rejected_headers=...` lists changed names and scope decisions, never values.
+- `Muse web API rejected cookies (endpoint=..., status=..., reason=rejected)`
+  identifies the failing endpoint and HTTP status. A normal 401/403 makes
+  `/health` report `muse_auth_state=rejected`; a missing or locally expired file
+  reports `expired`.
+- `Set-Cookie ignored (name=..., reason=...)` means the bridge rejected a
+  malformed cookie update, for example a `__Host-*` cookie carrying `Domain` or
+  an invalid path.
+- If `removed_names=hatch_sess` appears, the server explicitly removed the
+  session cookie in the matching scope. Re-export fresh cookies; if it repeats,
+  the Muse account/session rather than the bridge needs attention.
+- If `ignored_removal_names` repeats while an old value is still being sent,
+  the export most likely flattened single-host cookies to `.muse.ai TRUE`.
+  Re-export without changing cookie domains.
+
+If the browser login expires, sign in at `muse.ai` again and replace
+`data/cookies-muse.txt`, keeping mode `0600`.
+
+## How it works
+
+```text
+WeChat iLink getupdates long poll
+  └─ owner allowlist / group filtering / message_id deduplication
+      └─ crash-safe durable queue: queue/pending
+          └─ inbound conversion: text, image, voice, video, file, quote
+              └─ Muse /chat/stream (fixed session_id, text + images)
+
+Muse backend (gadget / web / dual)
+  └─ /chat/subscribe over Noise XX + WebSocket
+  └─ delta.text_append / final text / presentation / option widget
+      └─ dual mode: presentation media tries gadget first, then cookie fallback
+      └─ default: wait for message_done and send the whole reply
+          └─ split only above iLink's 2000-grapheme hard limit
+
+127.0.0.1:8765 /push
+  └─ whitelist path check → cached context_token → iLink media/message send
+```
+
+Modules:
+
+- `ilink_client.py`: QR login, iLink HTTP/JSON, single-active long-poll
+  pipeline, AES-128-ECB CDN media, owner filtering, durable deduplication,
+  `context_token`, typing tickets, text/media sending, and sanitized timing
+  logs.
+- `muse_client.py`: unified Muse session interface, fixed-session sends, NDJSON
+  event decoding, reconnect backoff, Noise tunnel media, and the gadget backend.
+- `muse_web.py`: Netscape cookie parsing, `muse.ai` account/VM discovery,
+  `/api/hatch/token` and notary flow, `hatch-web` Noise identity, cookie
+  keepalive/rotation, and the optional media fallback session.
+- `bridge.py`: durable inbox worker, event routing, reply segmentation, option
+  state, typing, file allowlists, outbound media routing, and proactive push.
+- `media.py`: Pillow image compression, SILK-to-WAV decoding, container/duration
+  probing, original-name file storage, and safe duplicate naming. Text
+  extraction and local STT helpers remain available, but inbound video is not
+  converted to keyframes and file excerpts are not pasted into the conversation.
+- `emoji.py`: common WeChat bracketed emoji shortcodes ↔ Unicode emoji, with
+  Markdown code protection.
+- `push_server.py`: loopback-only `/health` and `/push`.
+- `pairing.py`: BlueZ/D-Bus pairing wrapper around the pinned official
+  `musegadget` SDK.
+
+## Muse modes
+
+### `gadget`: official device pairing
+
+`gadget` is the default when `MUSE_BACKEND` is omitted. It uses credentials
+created by BLE pairing and does not read browser cookies.
+
+Pairing needs BlueZ, D-Bus, `python3-dbus`, and `python3-gi` on a Linux machine
+with Bluetooth. The runtime container does not perform pairing. Pair on a
+Bluetooth-capable Linux host, then copy the credential directory to the target
+state volume.
+
+```sh
+sudo apt-get install -y bluez python3-dbus python3-gi
+python3 -m venv --system-site-packages ~/.venvs/wechat-muse-bridge
+~/.venvs/wechat-muse-bridge/bin/pip install .
+
+export BRIDGE_STATE_DIR="$HOME/wmb-state"
+export MUSE_CREDENTIALS_DIR="$BRIDGE_STATE_DIR/muse"
+export MUSE_SESSION_ID="replace-with-your-muse-session-id"
+~/.venvs/wechat-muse-bridge/bin/wechat-muse-bridge pair
+```
+
+The command prompts for the SDK token without echoing it, then advertises a
+`MuseGadgetXXXXXX` device through the official SDK. Select that device in the
+Muse app and confirm. The result is:
+
+- `identity.json`
+- `pairing.json`
+- `sdk_token`
+
+Use `pair --force` only when rotating the SDK token and replacing the existing
+pairing. Copy the whole `muse/` directory to the target state volume with mode
+`0700` on directories and `0600` on files. Do not overwrite another gadget's
+state directory.
+
+The image runs as UID/GID `10001`. If the mounted volume is owned by another
+user, make the private state directory writable by `10001:10001` or run the
+container with an explicit `--user`.
+
+### `dual`: gadget primary, cookie media fallback
+
+`dual` keeps all messaging, subscriptions, typing, inbound processing, options,
+reply segmentation, and proactive push on gadget credentials. Browser cookies
+are used only when a generated presentation media item is inaccessible to the
+gadget identity.
+
+For a presentation URL on the current VM's `*.metaaivm.com` host, the bridge:
+
+1. requests the normalized `/media/...` path through the current gadget Noise
+   session;
+2. if that fails (for example with 403), retries the same URL and VM through an
+   independent cookie `hatch-web` Noise session;
+3. sends real image/video/file media when either path returns bytes;
+4. if both fail, logs `fallback=push` and does not spam WeChat with placeholder
+   text.
+
+Provide both credential sources:
+
+```dotenv
+MUSE_BACKEND=dual
+MUSE_CREDENTIALS_DIR=/data/muse
+MUSE_WEB_COOKIE_FILE=/data/cookies-muse.txt
+MUSE_WEB_KEEPALIVE_S=600
+```
+
+Cookie failures in `dual` mode update `muse_media_fallback_degraded` and
+`muse_media_fallback_auth_state` without changing the gadget primary connection.
+The existing `/push` endpoint remains the final manual fallback.
+
+### Mode comparison
+
+| Item | `gadget` | `web` | `dual` |
+|---|---|---|---|
+| Prerequisites | BlueZ/Bluetooth and Muse app pairing | Browser sign-in and cookies file | Both |
+| Messaging/subscriptions | Gadget | `hatch-web` | Gadget |
+| Generated media | Gadget Noise tunnel | Cookie Noise tunnel | Gadget first, same-VM cookie fallback |
+| Cookie rotation | Not used | Every 600 seconds | Every 600 seconds in fallback backend |
+| Failure mode | Re-pair after device removal | Main backend degrades when cookies expire | Cookie failure degrades media fallback only |
+| Credential risk | Device pairing state | Cookies grant full account access | Both secrets must be protected |
+
+## Configuration
+
+All runtime settings come from environment variables.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BRIDGE_STATE_DIR` | `./data`; `/data` in the image | State, queue, files, and logs; mode `0700` |
+| `MUSE_CREDENTIALS_DIR` | `$BRIDGE_STATE_DIR/muse` | Gadget `identity.json`, `pairing.json`, `sdk_token` |
+| `MUSE_BACKEND` | `gadget` | `gadget`, `web`, or `dual` |
+| `MUSE_SESSION_ID` | none | **Required** fixed Muse conversation ID |
+| `MUSE_VM_ID` | empty | Optional VM ID filter; otherwise default/first VM |
+| `MUSE_WEB_COOKIE_FILE` | `/data/cookies-muse.txt` | Netscape cookies for `web` or `dual` |
+| `MUSE_WEB_KEEPALIVE_S` | `600` | Cookie refresh interval; `0` disables keepalive |
+| `WECHAT_OWNER_IDS` | empty | **Required** comma-separated sender IDs allowed to use the bridge |
+| `WECHAT_API_BASE_URL` | `https://ilinkai.weixin.qq.com` | iLink API base URL |
+| `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN base URL |
+| `PUSH_HOST` | `127.0.0.1` | Loopback host for `/health` and `/push` only |
+| `PUSH_PORT` | `8765` | Local HTTP port; `0` disables the server |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
+| `BRIDGE_DEBUG` | `0` | Write full message debug data to the separate `0600` debug log |
+| `TYPING_INTERVAL_S` | `10` | Typing renewal interval |
+| `TYPING_IDLE_TIMEOUT_S` | `1800` | 30-minute fallback stop for typing without task activity |
+| `STREAM_EARLY_SEND_ENABLED` | `0` | Off: send one reply after done. On: early sentence/segment bubbles |
+| `STREAM_FLUSH_DELAY_S` | `0.5` | Early mode only: wait before a time-triggered segment |
+| `STREAM_FIRST_FLUSH_CHARS` | `80` | Early mode only: first segment limit |
+| `STREAM_FLUSH_CHARS` | `240` | Early mode only: later segment limit |
+| `STREAM_MIN_FLUSH_CHARS` | `12` | Early mode only: minimum visible characters before time/volume flush |
+| `MAX_INBOUND_FILE_BYTES` | `52428800` | Inbound file size limit |
+| `MAX_DOWNLOAD_BYTES` | `104857600` | Image/voice/video download limit |
+| `MAX_OUTBOUND_FILE_BYTES` | `104857600` | Outbound media size limit |
+| `MAX_EXTRACTED_TEXT_CHARS` | `500` | Retained compatibility setting; inbound excerpts are not injected |
+| `WECHAT_FILE_ALLOWED_DIRS` | empty | Extra outbound file roots, separated by `os.pathsep` |
+| `STT_ENABLED` | `0` | Reserved local Whisper switch; inbound messages are not rewritten by it |
+| `STT_MODEL_PATH` | empty | Local `faster-whisper` model directory |
+| `STT_LANGUAGE` | empty | Optional language code |
+
+Copy `.env.example` to a private `.env`. Never commit `.env`, `cookies-muse.txt`,
+session files, gadget credentials, or the `data/` directory.
+
+## Embedding, media, and conversation behavior
+
+- **Fixed session:** every inbound message uses `MUSE_SESSION_ID`. The bridge
+  does not create a new Muse conversation.
+- **Owner allowlist:** only `WECHAT_OWNER_IDS` may interact. Unknown senders and
+  group messages are dropped during polling; media is not downloaded for them.
+- **Durable inbox:** accepted messages are written under `queue/pending` before
+  forwarding. If Muse is disconnected, they remain on disk instead of being
+  rejected by WeChat.
+- **No automatic resend:** once a Muse send has started, a timeout/disconnect
+  becomes `ambiguous` and is not retried blindly. Reply delivery uses persistent
+  message-ID claims and `outbound_seen` so replayed events are not sent twice.
+- **Shared reply forwarding:** after the first whitelisted WeChat message in a
+  process, new final replies from that fixed Muse conversation—whether started
+  in the app or from WeChat—are forwarded to WeChat. Historical replay is
+  filtered by message ID.
+- **Typing:** the iLink `sendtyping` endpoint controls the WeChat “typing”
+  indicator, not a chat bubble. It starts immediately after a new inbound owner
+  message and is renewed every 10 seconds while the task is active. App-started
+  user messages and agent working/responding/compacting states can also trigger
+  it. Terminal task/reply/error states stop it.
+
+### Inbound media
+
+- **Text and images:** text is forwarded as-is. Images are decrypted,
+  compressed with Pillow when needed, and kept within the Muse 2 MiB image and
+  4 MiB request limits.
+- **Voice:** `voice_item.text` is preferred and shown as `[语音] <transcript>`.
+  Without a WeChat transcript, the original SILK audio is stored under `files/`
+  and the message only says `[语音]`. Local STT is not injected into the message.
+- **Video:** the complete file is stored under `files/` with its real container
+  extension, for example `video-20261218-213045.mp4`; duplicate names get `-2`,
+  `-3`, and so on. The message is only `[视频]` or `[视频 m:ss]`. No keyframes,
+  path, size, or marker are added.
+- **Files:** filenames are sanitized and size-limited. The original is stored
+  under `files/` with its original name; duplicates become `jph-2.js`,
+  `jph-3.js`, and the displayed name matches the saved name. The message is
+  `[文件] jph.js（40 KB）` with no path, raw byte count, excerpt, or marker.
+- **Quotes:** inline `ref_msg` content is used first, followed by recent
+  inbound/outbound cache lookup (500 items) and `partial_text`/`quotemd5`
+  validation. If no content can be recovered, a short unavailable notice is
+  used without exposing internal IDs.
+
+### Outbound replies and media
+
+- **One bubble by default:** `delta.text_append` is accumulated. The final text
+  is sent after `delta.message_done` / `message.assistant`. Only replies over
+  iLink's 2000-Unicode-grapheme hard limit are split, into the minimum number of
+  parts. Set `STREAM_EARLY_SEND_ENABLED=1` if lower first-token latency matters
+  more than keeping one bubble.
+- **Options:** `[[hatch_widget:<id>]]` is rendered as ①–㊿ or ordinary numbered
+  options. A numeric reply selects the matching original option text.
+- **File markers:** `[[wechat-file:<path>]]` is removed from the reply and only
+  ordinary files under `files/`, `WECHAT_FILE_ALLOWED_DIRS`, or an explicitly
+  allowed absolute file are sent. Path traversal and symlink escapes are
+  rejected.
+- **WeChat emoji shortcodes:** common `[强]`, `[发呆]`, `[害羞]`, `[微笑]`, and
+  other known codes are converted to Unicode emoji for normal text. Unknown
+  codes, ordinary labels, Markdown inline code, and fenced code blocks are
+  preserved.
+- **Presentation media:** `image`, `video`, `audio`, and `file` payloads are
+  searched recursively for HTTPS URLs, preferring original/large variants and
+  ignoring low-priority preview/avatar/thumbnail keys. The current VM's
+  `*.metaaivm.com/media/...` attachments are fetched through Noise and stored
+  under `files/`; public URLs still pass SSRF/HTTPS validation. Audio is always
+  sent as a file, never as a WeChat voice note. Media downloads run in background
+  tasks so text replies are not blocked.
+- **Media failures:** an inaccessible VM media attachment is retried through the
+  cookie fallback only in `dual` mode. If both paths fail, WeChat stays quiet
+  and a warning with `fallback=push` is logged. A public URL that passes
+  validation but cannot be downloaded may fall back to a concise label/link.
+  `/push` remains available for manual delivery.
+
+## Local push API and health
+
+`POST http://127.0.0.1:8765/push` accepts:
+
+```json
+{"file":"report.pdf","media_kind":"auto"}
+```
+
+It also accepts `text`, `owner_id` (must be in `WECHAT_OWNER_IDS`), and
+`media_kind` (`auto`, `image`, `video`, or `file`). A relative `file` is resolved
+under `$BRIDGE_STATE_DIR/files/`; absolute paths must be inside `files/` or a
+configured `WECHAT_FILE_ALLOWED_DIRS` root. `auto` sends image/video extensions
+as pictures/videos, and audio (`.wav`, `.mp3`, etc.) or other files as file
+items. Text uses the same 2000-grapheme segment limit and obeys the same file
+allowlist and size limits.
+
+Responses:
+
+- `200 {"ok":true,"parts":N}`: number of completed sends.
+- `400`: invalid JSON, parameters, or path.
+- `409 context_token_missing`: send a WeChat message first to cache a token.
+- `409 context_token_expired_or_rejected`: iLink rejected the token; the bridge
+  does not fall back to an unauthenticated send.
+- `502 delivery_failed_or_unknown`: upload/send failed or its result is unknown;
+  the API does not retry automatically.
+
+`GET http://127.0.0.1:8765/health` reports queue, Muse, cookie-fallback, and typing
+state. The process also writes `/data/heartbeat.json` atomically every 15
+seconds; `wechat-muse-bridge healthcheck --max-age 90` is used by the image
+health check.
+
+## Docker and ARM64 builds
+
+The image is based on `python:3.11-slim-bookworm`. Runtime system packages are
+`ffmpeg`, `ca-certificates`, and `libgomp1`; `git` is installed only in the wheel
+build stage. Pillow, cryptography, and graiax-silkcoder use available aarch64
+manylinux wheels. The build stage creates wheels, and the runtime stage installs
+them offline. No compilation runs inside the runtime container.
+
+Cross-building `linux/arm64` from an x86_64 host needs Docker Buildx with QEMU
+build support:
+
+```sh
+docker buildx inspect wmb-arm64 >/dev/null 2>&1 || \
+  docker buildx create --name wmb-arm64 --driver docker-container --use --bootstrap
+
+docker buildx build \
+  --platform linux/arm64 \
+  --build-arg INSTALL_STT=0 \
+  -t wechat-muse-bridge:local \
+  --load .
+
+docker save wechat-muse-bridge:local | gzip > /tmp/wechat-muse-bridge.tar.gz
+```
+
+Transfer the image archive and private state directory to the target ARM64 host,
+then load and run the image there. Do not rebuild inside a small router or
+production target.
+
+Local run with host networking:
+
+```sh
+docker run -d \
+  --name wechat-muse-bridge \
+  --restart unless-stopped \
+  --network host \
+  --env-file /secure/path/bridge.env \
+  -v /secure/path/state:/data \
+  wechat-muse-bridge:local
+```
+
+The state volume needs `wechat/session.json`; `gadget`/`dual` also need `muse/`
+pairing credentials; `web`/`dual` also need a writable `0600`
+`cookies-muse.txt`. If `/push` is not needed, set `PUSH_PORT=0` and bridge
+networking is sufficient. Health checks read `/data/heartbeat.json` and do not
+require publishing a port.
+
+The default image does not install `faster-whisper`. `INSTALL_STT=1` and the
+`STT_*` settings remain available for future/optional local transcription, but
+current inbound messages follow the “show what WeChat shows” rule and do not
+inject local transcripts.
+
+## Development and tests
+
+Python 3.9 or newer is supported; the container uses Python 3.11.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m pytest -q
+ruff check .
+```
+
+Tests do not contact real WeChat or Muse services. HTTP/CDN behavior uses
+`httpx.MockTransport`, Muse sessions use fakes, and the pinned official
+`musegadget` Noise initiator/responder fixtures cover handshake behavior.
+
+## Security and privacy
+
+- Cookies are full-account Muse credentials. Treat `cookies-muse.txt`,
+  `wechat/session.json`, gadget files, `.env`, and `data/` as secrets.
+- The bridge never logs cookie or token values. Default logs omit message
+  bodies; `BRIDGE_DEBUG=1` writes full message debug data only to a separate
+  `0600` log. Treat debug logs as sensitive too.
+- `/health` and `/push` bind to a loopback host only. Do not expose them through
+  a reverse proxy or publish port 8765.
+- Outbound file paths are restricted to `files/` and configured allowlisted
+  roots; traversal and symlink escapes are rejected.
+- The repository never ships real cookies, tokens, WeChat login state, pairing
+  state, or personal conversation IDs.
+
+## Known limitations
+
+- The web backend uses Muse's internal web APIs. Changes to `/api/session`,
+  `/api/hatch/token`, cookie names, or the `hatch-web` Noise endpoint can break
+  it. Re-exporting cookies does not fix a protocol change.
+- Cookie sessions can expire or be revoked. Re-export from a logged-in browser;
+  the bridge cannot recover a revoked session locally.
+- The same `cookies-muse.txt` should be written by one bridge process. The
+  atomic rotation is not a multi-instance distributed lock.
+- Real WeChat QR login, BLE pairing, Muse subscription event shapes, generated
+  media fields, and upstream permissions vary by account and deployment. Validate
+  them with your own account.
+- Replies that Muse never replays while the subscription is disconnected cannot
+  be recovered. Replayed events are deduplicated by message ID.
+- Generated media and `media/outbound/` are not deleted automatically. Monitor
+  the state volume and clean old files according to your retention policy.
+- Images over 2 MiB are converted with Pillow; animated GIFs keep only the first
+  frame on that path. HEIC/AVIF support depends on the installed Pillow
+  decoders.
+- Inbound files are stored with their original names and are not pasted into
+  messages. A configured Muse file-reading tool must use the filename shown in
+  the message; duplicate names are `-2`, `-3`, and so on.
+- File excerpts are not added to inbound messages, and inbound video is not
+  converted to keyframes. The Muse agent must inspect the stored original when
+  it needs the contents.
+- Muse's published `*.metaaivm.com` media addresses are normally reachable only
+  inside the Noise tunnel. A gadget identity may receive 403; `dual` mode can
+  retry with the same VM's cookie identity, while the final fallback is
+  `/push`.
+- `context_token` lifetime is controlled by iLink and is not exposed here. The
+  bridge requires a cached token and maps explicit rejection to `409`.
+- The bridge supports one iLink bot login at a time. Multiple owner IDs only
+  control access to the same fixed Muse session.
+
+## License and notices
+
+This project is released under the MIT License. See [`LICENSE`](LICENSE) for the
+full text and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party
+components, reference projects, pinned revisions, and licenses.
