@@ -12,7 +12,7 @@ The bridge supports three Muse identity modes:
 | Mode | Best for | Identity |
 |---|---|---|
 | `web` | Most users; no Bluetooth required | Browser-exported `muse.ai` cookies |
-| `dual` | Existing gadget users who want reliable generated-media delivery | Gadget primary, cookies as media fallback |
+| `dual` | Existing gadget users who want automatic fallback when gadget chat or media is unavailable | Gadget primary, cookies as chat and media fallback |
 | `gadget` | Users who prefer official device pairing | Official Muse gadget pairing credentials |
 
 This is an unofficial community project. It is not affiliated with or endorsed
@@ -201,8 +201,10 @@ WeChat iLink getupdates long poll
 
 Muse backend (gadget / web / dual)
   └─ /chat/subscribe over Noise XX + WebSocket
+  └─ gadget/dual + DEVICE_TOOLS=on: /api/gadget/control on the same connection
+      └─ link.register → link.invoke → link.result (system.run/file/health)
   └─ delta.text_append / final text / presentation / option widget
-      └─ dual mode: presentation media tries gadget first, then cookie fallback
+      └─ dual mode: gadget first; cookie fallback for chat and presentation media
       └─ default: wait for message_done and send the whole reply
           └─ split only above iLink's 2000-grapheme hard limit
 
@@ -218,9 +220,14 @@ Modules:
   logs.
 - `muse_client.py`: unified Muse session interface, fixed-session sends, NDJSON
   event decoding, reconnect backoff, Noise tunnel media, and the gadget backend.
+- `dual_client.py`: gadget-primary chat selection, cookie send/event failover,
+  switch hysteresis, cross-channel tunnel media fallback, and deduplicated
+  active-channel event delivery.
 - `muse_web.py`: Netscape cookie parsing, `muse.ai` account/VM discovery,
   `/api/hatch/token` and notary flow, `hatch-web` Noise identity, cookie
   keepalive/rotation, and the optional media fallback session.
+- `device_tools.py`: bounded `system.run`, chunked `file.read`/`file.write`,
+  and `device.health` execution for the paired gadget connection.
 - `bridge.py`: durable inbox worker, event routing, reply segmentation, option
   state, typing, file allowlists, outbound media routing, and proactive push.
 - `media.py`: Pillow image compression, SILK-to-WAV decoding, container/duration
@@ -273,46 +280,133 @@ The image runs as UID/GID `10001`. If the mounted volume is owned by another
 user, make the private state directory writable by `10001:10001` or run the
 container with an explicit `--user`.
 
-### `dual`: gadget primary, cookie media fallback
+### `dual`: gadget primary, cookie chat and media fallback
 
-`dual` keeps all messaging, subscriptions, typing, inbound processing, options,
-reply segmentation, and proactive push on gadget credentials. Browser cookies
-are used only when a generated presentation media item is inaccessible to the
-gadget identity.
+`dual` keeps gadget as the preferred channel for sends, subscriptions, replies,
+typing, inbound processing, options, and proactive push. Browser cookies are a
+second identity for the same VM and fixed session. `DUAL_CHAT_FALLBACK` defaults
+to `on`; setting it to `off` restores the older media-only fallback behavior.
 
-For a presentation URL on the current VM's `*.metaaivm.com` host, the bridge:
+Chat failover works as follows:
 
-1. requests the normalized `/media/...` path through the current gadget Noise
-   session;
-2. if that fails (for example with 403), retries the same URL and VM through an
-   independent cookie `hatch-web` Noise session;
-3. sends real image/video/file media when either path returns bytes;
-4. if both fail, logs `fallback=push` and does not spam WeChat with placeholder
-   text.
+- If gadget is disconnected, fails authentication, or explicitly rejects a
+  send as not delivered, the bridge sends the message through the cookie
+  `hatch-web` session. Images use the same cookie `/chat/stream` path.
+- A gadget outage causes subscription events to move to the cookie channel
+  immediately for authentication failures and after 5 seconds otherwise.
+  This tolerates a single reconnect cycle that heals within a few seconds.
+  Once gadget remains connected through `/chat/subscribe` for 3 seconds, the
+  active channel switches back to gadget.
+- The bridge keeps the cookie session as a standby subscription so failover
+  and recovery do not wait for a fresh Noise handshake or lose replies. Events
+  received by the standby while the preferred channel was disconnected are
+  still drained promptly, while duplicates from overlapping subscriptions are
+  discarded. A persisted `outbound_seen` claim on the assistant reply/message
+  ID prevents a reply seen during the switch window from being delivered twice.
+- A send whose result is uncertain—for example a timeout after the request
+  started but before its acknowledgement arrived—is **never** retried through
+  the other channel. The `/chat/stream` protocol has no documented idempotency
+  key, so blindly retrying could create two user messages. The existing
+  ambiguous-delivery marking and notice apply instead.
+- If the VM itself is unavailable to both identities, `connected` remains
+  false and the durable inbox keeps one pending copy. When either channel
+  recovers, the message is sent once.
+- Cookie expiry or rejection only disables the fallback channel and is shown
+  in health/logs; it does not change the gadget primary connection. App-started
+  replies remain available whenever either subscription is healthy, including
+  while cookie fallback is active.
+- Device tools exist only on the gadget connection. They are unavailable while
+  chat is running through cookie fallback and return after gadget reconnects;
+  the cookie client never registers a second gadget identity.
+
+Presentation media follows the same two-channel rule. For a URL on the current
+VM's `*.metaaivm.com` host, the bridge first requests the normalized
+`/media/...` path through gadget, then retries the same path and VM through the
+cookie Noise session. If both fail, the existing `/push` workaround remains
+the final fallback.
 
 Provide both credential sources:
 
 ```dotenv
 MUSE_BACKEND=dual
+DUAL_CHAT_FALLBACK=on
 MUSE_CREDENTIALS_DIR=/data/muse
 MUSE_WEB_COOKIE_FILE=/data/cookies-muse.txt
 MUSE_WEB_KEEPALIVE_S=600
 ```
 
-Cookie failures in `dual` mode update `muse_media_fallback_degraded` and
-`muse_media_fallback_auth_state` without changing the gadget primary connection.
-The existing `/push` endpoint remains the final manual fallback.
+Health exposes `muse_chat_channel` (`gadget` or `web`),
+`muse_chat_channel_reason`, `muse_chat_fallback_active`, and separate fallback
+degradation/auth fields. Switch and send-fallback logs contain only channel,
+reason, result, and exception type—never message text, cookies, or tokens.
 
 ### Mode comparison
 
 | Item | `gadget` | `web` | `dual` |
 |---|---|---|---|
 | Prerequisites | BlueZ/Bluetooth and Muse app pairing | Browser sign-in and cookies file | Both |
-| Messaging/subscriptions | Gadget | `hatch-web` | Gadget |
+| Messaging/subscriptions | Gadget | `hatch-web` | Gadget; cookie fallback after outage |
 | Generated media | Gadget Noise tunnel | Cookie Noise tunnel | Gadget first, same-VM cookie fallback |
+| Device tools | Opt-in (`DEVICE_TOOLS=on`) | Never | Opt-in through the gadget primary |
 | Cookie rotation | Not used | Every 600 seconds | Every 600 seconds in fallback backend |
-| Failure mode | Re-pair after device removal | Main backend degrades when cookies expire | Cookie failure degrades media fallback only |
+| Failure mode | Re-pair after device removal | Main backend degrades when cookies expire | Gadget failure uses cookie; both down queues inbound; cookie failure only disables fallback |
 | Credential risk | Device pairing state | Cookies grant full account access | Both secrets must be protected |
+
+## Device tools (gadget and dual only)
+
+`DEVICE_TOOLS` defaults to **off**. When it is enabled with `MUSE_BACKEND=gadget`
+or `dual`, the bridge uses the existing paired Noise connection to open the
+official `/api/gadget/control` stream and register:
+
+- `system.run`: `/bin/bash -c`, stdout/stderr, exit code, timeout, and bounded
+  output
+- `file.read`: absolute-path reads in chunks of at most 64 KiB
+- `file.write`: ordered chunks, atomic publication, optional SHA-256 check,
+  parent creation, and overwrite control
+- `device.health`: uptime/load, memory, disk, and software version where the
+  host exposes them
+
+No second Bluetooth pairing or extra connection is required. The web backend
+never registers device tools, even if `DEVICE_TOOLS=on`.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DEVICE_TOOLS` | `off` | Enable the official gadget control stream and four tools |
+| `DEVICE_TOOLS_WORKDIR` | `$BRIDGE_STATE_DIR/workspace` | Default `system.run` working directory; created when tools start |
+| `DEVICE_TOOLS_TIMEOUT_MS` | `120000` | Default and maximum `system.run` timeout, capped at `600000` |
+| `DEVICE_TOOLS_OUTPUT_BYTES` | `98304` | Per-stream output limit, capped at `98304` |
+
+> **Security warning:** enabling device tools is equivalent to giving the
+> paired Muse account shell and file access as the bridge process user. The
+> image runs as UID/GID `10001`, so access is normally limited to the
+> container filesystem and its mounted volumes. The setting is **not** a
+> sandbox: `system.run` can use any network reachable by the container,
+> including a host network, and `file.read`/`file.write` accept absolute paths
+> allowed by that user's filesystem permissions. Do not mount credentials,
+> host root filesystems, or a Docker socket unless you intend to grant them.
+> Keep the default `off` when device control is not needed.
+
+`DEVICE_TOOLS_WORKDIR` is only the default working directory; it is not a
+chroot. Commands and absolute file paths can reach anything the bridge user can
+access. Tool logs record only the tool name, result state, duration, exit code,
+timeout flag, and truncation flag. They do not record command text, output,
+file paths, or file contents. Tool results themselves are returned to the
+authenticated Muse session.
+
+The runtime image includes `bash` and the OpenSSH client (`ssh`). Commands
+receive only a minimal environment with `HOME`, `PATH`, and locale settings;
+other host environment variables and the host SSH agent are not inherited
+automatically. To SSH to another machine, place the required key/config in the
+mounted data volume and point `HOME` at it (for example `HOME=/data`, with keys
+under `/data/.ssh/`, directory mode `0700`, and private-key file mode `0600`),
+or pass a configuration file explicitly with `ssh -F /path/to/config`.
+
+Only one process should register a given gadget identity. Enabling tools makes
+this bridge claim `/api/gadget/control` for its paired identity, so stop any
+separate `musegadget` process using that same identity first; otherwise the
+two processes replace or kick each other's registration. With `DEVICE_TOOLS=off`
+the bridge does not open the control stream and does not disturb a separate
+official gadget service.
 
 ## Configuration
 
@@ -323,10 +417,15 @@ All runtime settings come from environment variables.
 | `BRIDGE_STATE_DIR` | `./data`; `/data` in the image | State, queue, files, and logs; mode `0700` |
 | `MUSE_CREDENTIALS_DIR` | `$BRIDGE_STATE_DIR/muse` | Gadget `identity.json`, `pairing.json`, `sdk_token` |
 | `MUSE_BACKEND` | `gadget` | `gadget`, `web`, or `dual` |
+| `DUAL_CHAT_FALLBACK` | `on` | Dual only: cookie fallback for chat/subscriptions; ignored by `gadget` and `web` |
 | `MUSE_SESSION_ID` | none | **Required** fixed Muse conversation ID |
 | `MUSE_VM_ID` | empty | Optional VM ID filter; otherwise default/first VM |
 | `MUSE_WEB_COOKIE_FILE` | `/data/cookies-muse.txt` | Netscape cookies for `web` or `dual` |
 | `MUSE_WEB_KEEPALIVE_S` | `600` | Cookie refresh interval; `0` disables keepalive |
+| `DEVICE_TOOLS` | `off` | Gadget/dual only: register official device tools; highly privileged |
+| `DEVICE_TOOLS_WORKDIR` | `$BRIDGE_STATE_DIR/workspace` | Default command working directory; not a sandbox |
+| `DEVICE_TOOLS_TIMEOUT_MS` | `120000` | Default and maximum command timeout, up to `600000` |
+| `DEVICE_TOOLS_OUTPUT_BYTES` | `98304` | Per-stream output limit, up to `98304` |
 | `WECHAT_OWNER_IDS` | empty | **Required** comma-separated sender IDs allowed to use the bridge |
 | `WECHAT_API_BASE_URL` | `https://ilinkai.weixin.qq.com` | iLink API base URL |
 | `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN base URL |
@@ -535,6 +634,10 @@ Tests do not contact real WeChat or Muse services. HTTP/CDN behavior uses
   a reverse proxy or publish port 8765.
 - Outbound file paths are restricted to `files/` and configured allowlisted
   roots; traversal and symlink escapes are rejected.
+- `DEVICE_TOOLS=on` grants shell and absolute-path file access as the bridge
+  process user through the paired gadget connection. Keep it off unless
+  required, use a minimally mounted unprivileged container, and never run a
+  second `musegadget` with the same identity at the same time.
 - The repository never ships real cookies, tokens, WeChat login state, pairing
   state, or personal conversation IDs.
 
@@ -545,6 +648,13 @@ Tests do not contact real WeChat or Muse services. HTTP/CDN behavior uses
   it. Re-exporting cookies does not fix a protocol change.
 - Cookie sessions can expire or be revoked. Re-export from a logged-in browser;
   the bridge cannot recover a revoked session locally.
+- With `dual` chat fallback enabled, the cookie identity keeps a standby
+  subscription so failover is immediate. This is a second read-only Noise
+  session; it does not forward duplicate replies or register device tools.
+- When gadget and cookie transports are both unavailable (for example when the
+  VM itself is down), inbound WeChat messages remain in the durable queue. A
+  request already sent whose acknowledgement is lost is marked ambiguous and
+  is not retried across channels, because no idempotency key is documented.
 - The same `cookies-muse.txt` should be written by one bridge process. The
   atomic rotation is not a multi-instance distributed lock.
 - Real WeChat QR login, BLE pairing, Muse subscription event shapes, generated
@@ -560,6 +670,10 @@ Tests do not contact real WeChat or Muse services. HTTP/CDN behavior uses
 - Inbound files are stored with their original names and are not pasted into
   messages. A configured Muse file-reading tool must use the filename shown in
   the message; duplicate names are `-2`, `-3`, and so on.
+- Device tools execute with the bridge user's permissions rather than a
+  separate sandbox account. `DEVICE_TOOLS_WORKDIR` does not restrict `cwd` or
+  absolute file paths, and a host-network container can reach host-reachable
+  networks. Verify the deployed container mounts and user before enabling it.
 - File excerpts are not added to inbound messages, and inbound video is not
   converted to keyframes. The Muse agent must inspect the stored original when
   it needs the contents.

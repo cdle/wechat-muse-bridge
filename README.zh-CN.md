@@ -9,7 +9,7 @@
 | 模式 | 适合谁 | 身份来源 |
 |---|---|---|
 | `web` | 大多数用户；无需蓝牙 | 从浏览器导出的 `muse.ai` cookies |
-| `dual` | 已有 gadget，同时希望生成媒体更可靠 | gadget 主通道 + cookies 媒体兜底 |
+| `dual` | 已有 gadget，希望在通道异常时聊天和生成媒体都能自动兜底 | gadget 主通道 + cookies 聊天与媒体兜底 |
 | `gadget` | 更愿意使用官方设备配对 | 官方 Muse gadget 配对凭据 |
 
 这是非官方社区项目，与腾讯或 Meta 没有隶属或背书关系。Muse 网页接口和微信 iLink 行为可能变化。
@@ -147,8 +147,10 @@ services:
 
 Muse 后端（gadget / web / dual）
   └─ /chat/subscribe（Noise XX over WebSocket）
+  └─ gadget/dual 且 DEVICE_TOOLS=on：同一连接上的 /api/gadget/control
+      └─ link.register → link.invoke → link.result（system.run/file/health）
   └─ delta.text_append / 最终正文 / presentation / option widget
-      └─ dual 模式：presentation 媒体先试 gadget，再试 cookie
+      └─ dual 模式：gadget 优先；cookie 兜底聊天和 presentation 媒体
       └─ 默认等 message_done 后整条发送
           └─ 超过 iLink 的 2000 字素簇硬上限才拆分
 
@@ -160,7 +162,9 @@ Muse 后端（gadget / web / dual）
 
 - `ilink_client.py`：二维码登录、iLink HTTP/JSON、单活跃长轮询流水线、AES-128-ECB CDN 媒体、主人过滤、持久去重、`context_token`、typing 票据、文字/媒体发送与脱敏耗时日志。
 - `muse_client.py`：统一 Muse 会话接口、固定会话发送、NDJSON 事件解码、重连退避、Noise 隧道媒体和 gadget 后端。
+- `dual_client.py`：gadget 主聊天选择、cookie 发送/订阅兜底、切换滞回、跨通道隧道媒体兜底，以及活动通道事件去重转发。
 - `muse_web.py`：Netscape cookie 解析、`muse.ai` VM 发现、`/api/hatch/token` 与 notary 流程、`hatch-web` Noise 身份、cookie 续期轮换和可选媒体兜底会话。
+- `device_tools.py`：为已配对 gadget 连接提供有界 `system.run`、分块 `file.read`/`file.write` 和 `device.health` 执行器。
 - `bridge.py`：持久 inbox worker、事件路由、回复分段、选项状态、typing、文件白名单、出站媒体路由与主动推送。
 - `media.py`：Pillow 图片压缩、SILK 转 WAV、容器/时长探测、原名存档与安全重名处理；文本抽取和本地 STT helper 保留，但入站视频不转关键帧，文件摘录也不贴入消息。
 - `emoji.py`：微信方括号表情短码与 Unicode 双向转换，保护 Markdown 代码。
@@ -196,38 +200,71 @@ export MUSE_SESSION_ID="replace-with-your-muse-session-id"
 
 镜像用户为 UID/GID `10001`。如果挂载卷属主不同，请把私有状态目录授权给 `10001:10001`，或用明确的 `--user` 启动容器。
 
-### `dual`：gadget 主通道 + cookie 媒体兜底
+### `dual`：gadget 主通道 + cookie 聊天和媒体兜底
 
-`dual` 的发消息、订阅事件、typing、入站处理、选项、回复分段和主动推送全部使用 gadget 凭据。浏览器 cookies 只在生成出来的 presentation 媒体对 gadget 身份不可读时使用。
+`dual` 优先使用 gadget 发送消息、订阅事件、接收回复、typing、入站处理、选项和主动推送。浏览器 cookies 是同一 VM、同一固定会话的第二套身份。`DUAL_CHAT_FALLBACK` 默认 `on`；设为 `off` 会恢复旧的“仅媒体兜底”行为。
 
-对于当前 VM 的 `*.metaaivm.com` presentation URL，桥会：
+聊天兜底策略：
 
-1. 通过当前 gadget Noise 会话请求规范化的 `/media/...` 路径；
-2. 如果失败（例如 403），通过独立的 cookie `hatch-web` Noise 会话，对同一 URL、同一 VM 重试；
-3. 任一通路返回字节后，真实发送图片/视频/文件；
-4. 两条通路都失败时记录 `fallback=push`，不向微信发送占位文字。
+- gadget 断开、认证失败，或服务端明确拒绝且确定未送达时，桥改由 cookie `hatch-web` 会话发送；图片同样走 cookie 的 `/chat/stream`。
+- 认证类 gadget 错误会立即把订阅事件切到 cookie；其他连接故障持续 5 秒后切换，因此单次几秒内自愈的重连不会触发来回切换。gadget 通过 `/chat/subscribe` 连续稳定 3 秒后自动切回。
+- cookie 会话作为常驻备用订阅保持连接，避免故障切换时重新握手和丢失回复。首选通道断开期间由备用通道收到的回复也会及时继续转发，重叠订阅的重复事件会丢弃；持久化的 `outbound_seen` 再按 assistant reply/message ID 认领，确保切换窗口内同一回复不会经两条通道各发一次。
+- 发送结果不确定时（例如请求已开始、等待回执期间超时或断线），**绝不**通过另一通道重发。`/chat/stream` 没有文档化的幂等键，盲目重发可能产生两条用户消息；继续使用现有的 ambiguous（不确定）标记和提示。
+- 若 VM 本身不可达、两条通道都断开，`connected` 保持 false，持久 inbox 只保留一份待发消息；任一通道恢复后只送达一次。
+- cookie 过期或被拒绝只降级兜底能力并显示在健康状态/日志中，不影响 gadget 主连接。任一订阅健康时，包括兜底期间，App 发起的回复仍会转发；typing 继续由微信 iLink 独立续期。
+- 设备工具只存在于 gadget 连接上。cookie 聊天兜底期间设备工具不可用，gadget 恢复后重新可用；cookie 客户端不会注册第二个 gadget 身份。
+
+Presentation 媒体沿用双通道规则：对当前 VM 的 `*.metaaivm.com` 地址，桥先通过 gadget 请求规范化的 `/media/...`，失败（如 403）后由同一 VM 的 cookie Noise 会话重试；两边都失败时，`/push` 仍是最后的手动兜底。
 
 同时提供两套身份：
 
 ```dotenv
 MUSE_BACKEND=dual
+DUAL_CHAT_FALLBACK=on
 MUSE_CREDENTIALS_DIR=/data/muse
 MUSE_WEB_COOKIE_FILE=/data/cookies-muse.txt
 MUSE_WEB_KEEPALIVE_S=600
 ```
 
-`dual` 中 cookie 失败只影响 `muse_media_fallback_degraded` 与 `muse_media_fallback_auth_state`，不会改变 gadget 主连接。`/push` 仍是最后的手动兜底。
+健康检查会暴露 `muse_chat_channel`（`gadget` 或 `web`）、`muse_chat_channel_reason`、`muse_chat_fallback_active`，以及单独的兜底降级和认证状态。切换与兜底发送日志只包含通道、原因、结果和异常类型，不记录消息正文、cookie 或 token。
 
 ### 模式对比
 
 | 项目 | `gadget` | `web` | `dual` |
 |---|---|---|---|
 | 前提 | BlueZ/蓝牙与 Muse App 配对 | 浏览器登录并导出 cookies | 两者都准备 |
-| 消息/订阅 | gadget | `hatch-web` | gadget |
+| 消息/订阅 | gadget | `hatch-web` | gadget 主通道；异常时 cookie 兜底 |
 | 生成媒体 | gadget Noise 隧道 | cookie Noise 隧道 | gadget 优先，失败后同一 VM 的 cookie 重试 |
+| 设备工具 | 可选开启（`DEVICE_TOOLS=on`） | 永不提供 | 通过 gadget 主通道可选开启 |
 | cookie 续期 | 不使用 | 每 600 秒 | 兜底后端每 600 秒 |
-| 失效形态 | 设备被移除后需重新配对 | cookie 过期后主后端降级 | cookie 失败只降级媒体兜底 |
+| 失效形态 | 设备被移除后需重新配对 | cookie 过期后主后端降级 | gadget 故障走 cookie；两边都断时入站排队；cookie 故障只禁用兜底 |
 | 凭据风险 | 设备配对状态 | cookies 等同账号完整权限 | 两套秘密都要保护 |
+
+## 设备工具（仅 gadget / dual）
+
+`DEVICE_TOOLS` 默认**关闭**。在 `MUSE_BACKEND=gadget` 或 `dual` 下开启后，桥会复用现有已配对的 Noise 连接，打开官方 `/api/gadget/control` 流并注册：
+
+- `system.run`：`/bin/bash -c`，返回 stdout/stderr、退出码，支持超时和有界输出
+- `file.read`：按绝对路径分块读取，每块最多 64 KiB
+- `file.write`：按顺序写分块、原子发布、可选 SHA-256 校验、创建父目录和覆盖控制
+- `device.health`：在主机提供时返回运行时间、负载、内存、磁盘和软件版本
+
+不需要重新做蓝牙配对，也不需要第二条连接。纯 `web` 后端即使配置了 `DEVICE_TOOLS=on` 也永不注册设备工具。
+
+| 变量 | 默认 | 用途 |
+|---|---|---|
+| `DEVICE_TOOLS` | `off` | 开启官方 gadget 控制流和四个工具 |
+| `DEVICE_TOOLS_WORKDIR` | `$BRIDGE_STATE_DIR/workspace` | `system.run` 默认工作目录，开启工具时创建 |
+| `DEVICE_TOOLS_TIMEOUT_MS` | `120000` | 命令默认及最大超时，最高 `600000` |
+| `DEVICE_TOOLS_OUTPUT_BYTES` | `98304` | 每个输出流上限，最高 `98304` |
+
+> **安全警告：** 开启设备工具，等同向已配对的 Muse 账号授予桥进程用户的 shell 和文件访问权。镜像默认以 UID/GID `10001` 运行，因此通常只能访问容器文件系统和挂载卷。该配置**不是**沙箱：`system.run` 可以使用容器可达的任何网络（包括 host 网络），`file.read`/`file.write` 接受该用户权限允许的任意绝对路径。除非明确打算授权，否则不要把凭据、宿主机根目录或 Docker socket 挂进容器。不需要设备控制时保持默认 `off`。
+
+`DEVICE_TOOLS_WORKDIR` 只是默认工作目录，不是 chroot。命令和绝对文件路径可以访问桥用户能访问的任何位置。工具日志只记录工具名、结果状态、耗时、退出码、是否超时和是否截断，不记录命令正文、输出、文件路径或文件内容；工具结果本身会返回给经过认证的 Muse 会话。
+
+运行时镜像已内置 `bash` 和 OpenSSH 客户端（`ssh`）。子进程只接收包含 `HOME`、`PATH` 和区域设置的最小环境；其他宿主机环境变量和宿主机 SSH agent 不会自动继承。要 SSH 到其他机器，请把所需密钥/配置放进挂载的数据卷并让 `HOME` 指向该卷（例如 `HOME=/data`，密钥放 `/data/.ssh/`，目录权限 `0700`、私钥文件 `0600`），或用 `ssh -F <config路径>` 显式传入配置文件。
+
+同一设备身份只能由一个进程注册。开启工具后，本桥会用配对身份占用 `/api/gadget/control`，因此必须先停止使用同一身份运行的独立 `musegadget`，否则两个进程会替换或互踢注册。`DEVICE_TOOLS=off` 时桥不打开控制流，也不会干扰独立的官方 gadget 服务。
 
 ## 配置
 
@@ -238,10 +275,15 @@ MUSE_WEB_KEEPALIVE_S=600
 | `BRIDGE_STATE_DIR` | `./data`；镜像内 `/data` | 状态、队列、文件和日志根目录，权限 `0700` |
 | `MUSE_CREDENTIALS_DIR` | `$BRIDGE_STATE_DIR/muse` | gadget `identity.json`、`pairing.json`、`sdk_token` |
 | `MUSE_BACKEND` | `gadget` | `gadget`、`web` 或 `dual` |
+| `DUAL_CHAT_FALLBACK` | `on` | 仅 dual：用 cookie 兜底聊天和订阅；`gadget`/`web` 忽略 |
 | `MUSE_SESSION_ID` | 无 | **必填**，固定 Muse 对话 ID |
 | `MUSE_VM_ID` | 空 | 可选，限定连接某个 VM；否则选默认/第一个 |
 | `MUSE_WEB_COOKIE_FILE` | `/data/cookies-muse.txt` | `web` 或 `dual` 使用的 Netscape cookies |
 | `MUSE_WEB_KEEPALIVE_S` | `600` | cookie 续期间隔；`0` 关闭后台续期 |
+| `DEVICE_TOOLS` | `off` | 仅 gadget/dual：注册官方设备工具，权限敏感 |
+| `DEVICE_TOOLS_WORKDIR` | `$BRIDGE_STATE_DIR/workspace` | 默认命令工作目录，不是沙箱 |
+| `DEVICE_TOOLS_TIMEOUT_MS` | `120000` | 默认及最大命令超时，最高 `600000` |
+| `DEVICE_TOOLS_OUTPUT_BYTES` | `98304` | 每流输出上限，最高 `98304` |
 | `WECHAT_OWNER_IDS` | 空 | **必填**，逗号分隔允许使用桥的微信发送者 ID |
 | `WECHAT_API_BASE_URL` | `https://ilinkai.weixin.qq.com` | iLink API |
 | `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN |
@@ -370,18 +412,22 @@ ruff check .
 - 桥不记录 cookie 或 token 值。默认日志不写消息正文；`BRIDGE_DEBUG=1` 才把完整调试信息写入单独的 `0600` 日志，调试日志同样敏感。
 - `/health` 与 `/push` 只绑定回环地址。不要通过反向代理暴露，也不要发布 8765 端口。
 - 出站文件只允许 `files/` 和配置的白名单根；路径穿越和符号链接逃逸会被拒绝。
+- `DEVICE_TOOLS=on` 会通过已配对 gadget 连接授予桥进程用户的 shell 和绝对路径文件访问权。非必要不要开启，使用最小挂载的非特权容器，并且不要同时运行使用同一身份的第二个 `musegadget`。
 - 仓库不包含真实 cookies、token、微信登录态、配对状态或个人对话 ID。
 
 ## 已知限制
 
 - web 后端依赖 Muse 网页内部接口。`/api/session`、`/api/hatch/token`、cookie 名称或 `hatch-web` Noise 端点变化都可能导致失败，重新导出 cookies 不能解决协议变化。
 - cookie 会话会被过期或撤销，必须从浏览器重新导出；桥无法离线恢复。
+- 开启 `dual` 聊天兜底时，cookie 身份会保持一个常驻备用订阅以便立即切换。这是第二条只读 Noise 会话，不会重复转发回复，也不会注册设备工具。
+- gadget 与 cookie 两条通道都不可用时（例如 VM 本身停机），微信入站消息会留在持久队列。请求已经发出但回执丢失时，按不确定状态标记，不会跨通道重发，因为协议没有文档化的幂等键。
 - 同一个 `cookies-muse.txt` 只应由一个桥进程写入；原子轮换不是多实例分布式锁。
 - 真实微信扫码、BLE 配对、Muse 订阅事件字段、生成媒体字段及上游权限会因账号和部署而异，请用自己的账号验收。
 - 订阅断开期间 Muse 未重放的回复无法补发；重放事件按 message ID 去重。
 - 生成媒体和 `media/outbound/` 不会自动清理，请监控状态卷并按保留策略清理。
 - 大于 2 MiB 的动图 GIF 在压缩路径只保留首帧；HEIC/AVIF 取决于 Pillow 解码器。
 - 入站文件按原名保存但不贴入消息；Muse 必须用消息中显示的名字读取存档，重名会是 `-2`、`-3`。
+- 设备工具按桥进程用户的权限执行，没有额外沙箱账号。`DEVICE_TOOLS_WORKDIR` 不限制 `cwd` 或绝对文件路径，host 网络容器还能访问宿主机可达网络；开启前请核对容器挂载和运行用户。
 - 入站文件不附摘录，入站视频不转关键帧；Muse 需要内容时应读取 `files/` 中的原件。
 - Muse 发布的 `*.metaaivm.com` 媒体地址通常只在 Noise 隧道内可达。gadget 身份可能收到 403；`dual` 会用同一 VM 的 cookie 身份重试，最后仍可使用 `/push`。
 - `context_token` 的服务端 TTL 未公开，桥要求先缓存 token，并把明确拒绝映射为 `409`。

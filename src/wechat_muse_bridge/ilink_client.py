@@ -27,6 +27,7 @@ import httpx
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from . import __version__
 from .storage import (
     ContextStore,
     DurableInbox,
@@ -304,7 +305,7 @@ ILINK_APP_CLIENT_VERSION = _build_client_version(CHANNEL_VERSION)
 def _base_info() -> Dict[str, str]:
     return {
         "channel_version": CHANNEL_VERSION,
-        "bot_agent": "wechat-muse-bridge/0.1.0",
+        "bot_agent": f"wechat-muse-bridge/{__version__}",
     }
 
 

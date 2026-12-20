@@ -24,6 +24,8 @@ from .bridge import (
     TypingManager,
 )
 from .config import Settings
+from .device_tools import DeviceToolExecutor
+from .dual_client import DualMuseClient
 from .ilink_client import (
     IlinkApi,
     IlinkClient,
@@ -33,7 +35,7 @@ from .ilink_client import (
 )
 from .logging_setup import configure_logging
 from .media import MessageConverter, build_transcriber
-from .muse_client import MuseClient
+from .muse_client import GadgetMuseBackend, MuseClient
 from .muse_web import WebMediaFallback, WebMuseBackend
 from .push_server import PushServer
 from .storage import (
@@ -323,6 +325,18 @@ def make_muse_client(settings: Settings) -> MuseClient:
         "reconnect_max_s": settings.reconnect_max_s,
         "healthy_session_s": settings.healthy_session_s,
     }
+    device_tools = None
+    if settings.device_tools_enabled and settings.uses_muse_gadget:
+        device_tools = DeviceToolExecutor(
+            workdir=settings.device_workspace_dir,
+            timeout_ms=settings.device_tools_timeout_ms,
+            output_bytes=settings.device_tools_output_bytes,
+        )
+    elif settings.device_tools_enabled:
+        log.warning(
+            "DEVICE_TOOLS=on is ignored for MUSE_BACKEND=web; "
+            "cookie-only sessions never register device tools"
+        )
     if settings.muse_backend == "web":
         return MuseClient(
             backend=WebMuseBackend(
@@ -332,16 +346,39 @@ def make_muse_client(settings: Settings) -> MuseClient:
             **common,
         )
     if settings.muse_backend == "dual":
+        web_backend = WebMuseBackend(
+            cookie_file=settings.muse_web_cookie_file,
+            keepalive_s=settings.muse_web_keepalive_s,
+        )
+        if settings.dual_chat_fallback:
+            return DualMuseClient(
+                MuseClient(
+                    backend=GadgetMuseBackend(
+                        settings.muse_credentials_dir,
+                        device_tools=device_tools,
+                    ),
+                    **common,
+                ),
+                MuseClient(
+                    backend=web_backend,
+                    **common,
+                ),
+            )
         return MuseClient(
-            media_fallback=WebMediaFallback(
-                WebMuseBackend(
-                    cookie_file=settings.muse_web_cookie_file,
-                    keepalive_s=settings.muse_web_keepalive_s,
-                )
+            backend=GadgetMuseBackend(
+                settings.muse_credentials_dir,
+                device_tools=device_tools,
             ),
+            media_fallback=WebMediaFallback(web_backend),
             **common,
         )
-    return MuseClient(**common)
+    return MuseClient(
+        backend=GadgetMuseBackend(
+            settings.muse_credentials_dir,
+            device_tools=device_tools,
+        ),
+        **common,
+    )
 
 
 async def run_service(

@@ -120,6 +120,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"安全文件根数量：{1 + len(settings.file_allowed_dirs)}")
     print(f"本地推送：{settings.push_host}:{settings.push_port}")
     print(f"STT：{'开启' if settings.stt_enabled else '关闭'}")
+    if not settings.device_tools_enabled:
+        print("设备工具：关闭")
+    elif settings.uses_muse_gadget:
+        print(
+            "设备工具：开启"
+            f"（工作目录 {settings.device_workspace_dir}，"
+            f"超时 {settings.device_tools_timeout_ms} ms，"
+            f"每流输出上限 {settings.device_tools_output_bytes} bytes）"
+        )
+    else:
+        print("设备工具：配置为开启，但纯 web 模式永不注册设备工具")
     if not settings.wechat_owner_ids:
         print("警告：WECHAT_OWNER_IDS 为空，run 会拒绝启动。")
     return 0

@@ -35,6 +35,7 @@ from musegadget.link_client import DeviceDescription, LinkSession
 from musegadget.noise import Header
 
 from . import __version__
+from .device_tools import DeviceToolExecutor
 from .storage import (
     atomic_write_json,
     ensure_private_dir,
@@ -853,12 +854,28 @@ async def download_tunnel_media_from_session(
 def build_gadget_session(
     credentials: MuseCredentials,
     vm: MuseVM,
+    *,
+    device_tools: Optional[DeviceToolExecutor] = None,
 ) -> LinkSession:
+    commands = device_tools.specs() if device_tools is not None else {}
+
+    def run_command(
+        command: str,
+        params: Dict[str, Any],
+        timeout_ms: Optional[int],
+    ) -> Dict[str, Any]:
+        if device_tools is None:
+            return {
+                "ok": False,
+                "error": "device commands are disabled in wechat-muse-bridge",
+            }
+        return device_tools.run(command, params, timeout_ms)
+
     device = DeviceDescription(
         node_id=credentials.device_id,
         display_name="wechat-muse-bridge",
         version=__version__,
-        commands={},
+        commands=commands,
         model_id="muse-gadget-linux",
         model_name="WeChat Muse Bridge",
     )
@@ -867,11 +884,8 @@ def build_gadget_session(
         vm_id=vm.vm_id,
         vm_auth_token=vm.auth_token,
         device=device,
-        run_command=lambda command, params, timeout_ms: {
-            "ok": False,
-            "error": "device commands are disabled in wechat-muse-bridge",
-        },
-        register_device=False,
+        run_command=run_command,
+        register_device=device_tools is not None,
     )
 
 
@@ -889,6 +903,9 @@ class MuseBackend:
 
     async def create_session(self, vm: MuseVM) -> Any:
         raise NotImplementedError
+
+    async def wait_session_ready(self, session: Any) -> None:
+        await session.wait_transport_ready(HANDSHAKE_TIMEOUT_S)
 
     async def close(self) -> None:
         return None
@@ -912,12 +929,21 @@ class GadgetMuseBackend(MuseBackend):
         session_factory: Optional[
             Callable[[MuseCredentials, MuseVM], Any]
         ] = None,
+        device_tools: Optional[DeviceToolExecutor] = None,
     ) -> None:
         self._credentials_dir = credentials_dir
         self._account_factory = account_factory or (
             lambda: MuseAccount(credentials_dir)
         )
-        self._session_factory = session_factory or build_gadget_session
+        self._device_tools = device_tools
+        if session_factory is None:
+            self._session_factory = lambda creds, vm: build_gadget_session(
+                creds,
+                vm,
+                device_tools=device_tools,
+            )
+        else:
+            self._session_factory = session_factory
         self._account: Optional[MuseAccount] = None
 
     @property
@@ -948,6 +974,14 @@ class GadgetMuseBackend(MuseBackend):
     async def create_session(self, vm: MuseVM) -> Any:
         account = await self._get_account()
         return self._session_factory(account.credentials, vm)
+
+    async def wait_session_ready(self, session: Any) -> None:
+        if self._device_tools is not None:
+            wait_registered = getattr(session, "wait_registered", None)
+            if callable(wait_registered):
+                await wait_registered(HANDSHAKE_TIMEOUT_S)
+                return
+        await session.wait_transport_ready(HANDSHAKE_TIMEOUT_S)
 
     async def close(self) -> None:
         if self._account is not None:
@@ -1094,7 +1128,7 @@ class MuseClient:
         waiter = asyncio.create_task(wait_session())
         try:
             transport_waiter = asyncio.create_task(
-                session.wait_transport_ready(HANDSHAKE_TIMEOUT_S)
+                self._backend.wait_session_ready(session)
             )
             done, pending = await asyncio.wait(
                 {transport_waiter, waiter},

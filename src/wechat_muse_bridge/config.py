@@ -9,6 +9,12 @@ from pathlib import Path
 from typing import Mapping, Optional
 from urllib.parse import urlsplit
 
+from .device_tools import (
+    DEFAULT_TIMEOUT_MS as DEFAULT_DEVICE_TOOL_TIMEOUT_MS,
+    MAX_OUTPUT_BYTES as MAX_DEVICE_TOOL_OUTPUT_BYTES,
+    MAX_TIMEOUT_MS as MAX_DEVICE_TOOL_TIMEOUT_MS,
+)
+
 DEFAULT_WECHAT_API = "https://ilinkai.weixin.qq.com"
 DEFAULT_WECHAT_CDN = "https://novac2c.cdn.weixin.qq.com/c2c"
 
@@ -113,6 +119,11 @@ class Settings:
     muse_backend: str = "gadget"
     muse_web_cookie_file: Path = Path("/data/cookies-muse.txt")
     muse_web_keepalive_s: float = 600.0
+    dual_chat_fallback: bool = True
+    device_tools_enabled: bool = False
+    device_tools_workdir: Optional[Path] = None
+    device_tools_timeout_ms: int = DEFAULT_DEVICE_TOOL_TIMEOUT_MS
+    device_tools_output_bytes: int = MAX_DEVICE_TOOL_OUTPUT_BYTES
 
     @property
     def wechat_dir(self) -> Path:
@@ -133,6 +144,12 @@ class Settings:
     @property
     def media_dir(self) -> Path:
         return self.state_dir / "media"
+
+    @property
+    def device_workspace_dir(self) -> Path:
+        if self.device_tools_workdir is not None:
+            return self.device_tools_workdir
+        return self.state_dir / "workspace"
 
     @property
     def uses_muse_gadget(self) -> bool:
@@ -224,6 +241,35 @@ class Settings:
         )
         if muse_web_keepalive_s < 0:
             raise ValueError("MUSE_WEB_KEEPALIVE_S must not be negative")
+        dual_chat_fallback = _env_bool(values, "DUAL_CHAT_FALLBACK", True)
+        device_tools_enabled = _env_bool(values, "DEVICE_TOOLS", False)
+        device_workdir_raw = values.get("DEVICE_TOOLS_WORKDIR", "").strip()
+        device_workdir = (
+            Path(device_workdir_raw).expanduser().resolve(strict=False)
+            if device_workdir_raw
+            else state_dir / "workspace"
+        )
+        if device_workdir.exists() and not device_workdir.is_dir():
+            raise ValueError("DEVICE_TOOLS_WORKDIR must be a directory")
+        device_timeout_ms = _env_int(
+            values,
+            "DEVICE_TOOLS_TIMEOUT_MS",
+            DEFAULT_DEVICE_TOOL_TIMEOUT_MS,
+        )
+        if not 1 <= device_timeout_ms <= MAX_DEVICE_TOOL_TIMEOUT_MS:
+            raise ValueError(
+                f"DEVICE_TOOLS_TIMEOUT_MS must be 1..{MAX_DEVICE_TOOL_TIMEOUT_MS}"
+            )
+        device_output_bytes = _env_int(
+            values,
+            "DEVICE_TOOLS_OUTPUT_BYTES",
+            MAX_DEVICE_TOOL_OUTPUT_BYTES,
+        )
+        if not 1 <= device_output_bytes <= MAX_DEVICE_TOOL_OUTPUT_BYTES:
+            raise ValueError(
+                "DEVICE_TOOLS_OUTPUT_BYTES must be "
+                f"1..{MAX_DEVICE_TOOL_OUTPUT_BYTES}"
+            )
         if (
             stream_delay <= 0
             or stream_min_chars < 1
@@ -261,5 +307,10 @@ class Settings:
             muse_backend=backend,
             muse_web_cookie_file=muse_web_cookie_file,
             muse_web_keepalive_s=muse_web_keepalive_s,
+            dual_chat_fallback=dual_chat_fallback,
+            device_tools_enabled=device_tools_enabled,
+            device_tools_workdir=device_workdir,
+            device_tools_timeout_ms=device_timeout_ms,
+            device_tools_output_bytes=device_output_bytes,
         )
 

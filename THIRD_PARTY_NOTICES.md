@@ -12,7 +12,11 @@ LICENSE; it was used only as behavioral reference.
   `1ac9c405169f719d8cea52755c2105275df2a38e`, **Apache-2.0**.
   Source: <https://github.com/facebookincubator/muse-gadget-sdk>.
   Used for pairing, Noise XX, Noise framing, Noise HTTP multiplexing,
-  WebSocket support, and the BlueZ pairing entry point.
+  WebSocket support, the BlueZ pairing entry point, and the authenticated
+  gadget control stream. The `system.run`, `file.read`, `file.write`, and
+  `device.health` command schemas and behavior were implemented with reference
+  to the same Apache-2.0 SDK's `executor.py`, `fileops.py`, and
+  `link_client.py`; the bridge executor is a separate bounded implementation.
 - **muse-client@0.4.0** (`wong2/muse-client`), **Apache-2.0**.
   Source: <https://github.com/wong2/muse-client>.
   Used only to verify account, conversation, and event protocol behavior.

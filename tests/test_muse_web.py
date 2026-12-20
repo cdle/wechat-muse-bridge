@@ -14,6 +14,7 @@ import pytest
 from musegadget.noise import Header
 
 from wechat_muse_bridge.config import Settings
+from wechat_muse_bridge.dual_client import DualMuseClient
 from wechat_muse_bridge.muse_client import (
     MuseBackend,
     MuseClient,
@@ -1394,10 +1395,13 @@ async def test_backend_selection_defaults_to_gadget_and_supports_web_and_dual(
     assert dual_settings.uses_muse_web is True
     dual_client = make_muse_client(dual_settings)
     assert dual_client.backend_name == "gadget"
-    assert isinstance(dual_client._media_fallback, WebMediaFallback)
+    assert isinstance(dual_client, DualMuseClient)
+    assert isinstance(dual_client._fallback._backend, WebMuseBackend)
     health = dual_client.health()
     assert health["muse_backend"] == "gadget"
     assert health["muse_media_fallback"] == "web"
+    assert health["muse_chat_channel"] == "gadget"
+    assert health["muse_chat_fallback"] == "web"
     await dual_client.close()
 
     with pytest.raises(ValueError):

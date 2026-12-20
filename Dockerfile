@@ -33,7 +33,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PUSH_PORT=8765
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libgomp1 \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg libgomp1 openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=wheel-builder /wheels /wheels
