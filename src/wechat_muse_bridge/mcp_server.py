@@ -109,6 +109,7 @@ MCP_HEALTH_KEYS = frozenset(
         "mcp_batches_limit",
         "mcp_batches_remaining",
         "mcp_batches_worker_running",
+        "mcp_enabled",
         "mcp_server_enabled",
         "mcp_server_status",
     }
@@ -1163,5 +1164,7 @@ class McpServer:
         }
         summary.update(self._batches.stats())
         summary["version"] = __version__
+        summary["mcp_enabled"] = True
+        summary["mcp_server_enabled"] = True
         summary["mcp_server_status"] = "running"
         return summary

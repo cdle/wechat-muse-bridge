@@ -148,6 +148,8 @@ class Settings:
     device_tools_workdir: Optional[Path] = None
     device_tools_timeout_ms: int = DEFAULT_DEVICE_TOOL_TIMEOUT_MS
     device_tools_output_bytes: int = MAX_DEVICE_TOOL_OUTPUT_BYTES
+    mcp_switch_enabled: bool = False
+    mcp_switch_invalid: bool = False
     mcp_token: str = field(default="", repr=False, compare=False)
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8766
@@ -198,7 +200,11 @@ class Settings:
 
     @property
     def mcp_enabled(self) -> bool:
-        return bool(self.mcp_token and self.mcp_port != 0)
+        return bool(
+            self.mcp_switch_enabled
+            and self.mcp_token
+            and self.mcp_port != 0
+        )
 
     @property
     def mcp_loopback_only(self) -> bool:
@@ -340,6 +346,14 @@ class Settings:
                 "DEVICE_TOOLS_OUTPUT_BYTES must be "
                 f"1..{MAX_DEVICE_TOOL_OUTPUT_BYTES}"
             )
+        mcp_switch_enabled = False
+        mcp_switch_invalid = False
+        if "MCP_ENABLED" in values:
+            mcp_switch_raw = values.get("MCP_ENABLED", "").strip().lower()
+            if mcp_switch_raw in {"on", "true", "1"}:
+                mcp_switch_enabled = True
+            elif mcp_switch_raw not in {"off", "false", "0"}:
+                mcp_switch_invalid = True
         mcp_token = values.get("MCP_TOKEN", "").strip()
         if len(mcp_token.encode("utf-8")) > 4096 or any(
             ord(character) < 0x21 or ord(character) > 0x7E
@@ -352,7 +366,13 @@ class Settings:
         mcp_port = _env_int(values, "MCP_PORT", 8766)
         if not 0 <= mcp_port <= 65535:
             raise ValueError("MCP_PORT must be between 0 and 65535")
-        if mcp_token and mcp_port and push_port and mcp_port == push_port:
+        if (
+            mcp_switch_enabled
+            and mcp_token
+            and mcp_port
+            and push_port
+            and mcp_port == push_port
+        ):
             raise ValueError("MCP_PORT must differ from PUSH_PORT")
         mcp_max_body = _env_int(values, "MCP_MAX_BODY_BYTES", 64 * 1024)
         if not 1024 <= mcp_max_body <= 4 * 1024 * 1024:
@@ -460,6 +480,8 @@ class Settings:
             device_tools_workdir=device_workdir,
             device_tools_timeout_ms=device_timeout_ms,
             device_tools_output_bytes=device_output_bytes,
+            mcp_switch_enabled=mcp_switch_enabled,
+            mcp_switch_invalid=mcp_switch_invalid,
             mcp_token=mcp_token,
             mcp_host=mcp_host,
             mcp_port=mcp_port,

@@ -322,7 +322,8 @@ MUSE_WEB_KEEPALIVE_S=600
 | `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN |
 | `PUSH_HOST` | `127.0.0.1` | `/health` 与 `/push` 的回环监听地址 |
 | `PUSH_PORT` | `8765` | 本地 HTTP 端口；`0` 关闭服务 |
-| `MCP_TOKEN` | 空 | `/mcp` 的 Bearer token；为空时不启动 MCP（fail closed） |
+| `MCP_ENABLED` | `off` | MCP 显式开关；仅 `on`/`true`/`1` 开启（大小写不敏感） |
+| `MCP_TOKEN` | 空 | `/mcp` 的 Bearer token；须与 `MCP_ENABLED=on` 同时配置 |
 | `MCP_HOST` | `127.0.0.1` | MCP 监听地址；局域网或容器端口映射时需显式修改 |
 | `MCP_PORT` | `8766` | 独立 MCP HTTP 端口；`0` 关闭，且不得与 `PUSH_PORT` 相同 |
 | `MCP_MAX_BODY_BYTES` | `65536` | MCP 请求体大小上限 |
@@ -400,11 +401,11 @@ MUSE_WEB_KEEPALIVE_S=600
 - `409 context_token_expired_or_rejected`：iLink 明确拒绝 token；不会改用无 token 兜底。
 - `502 delivery_failed_or_unknown`：上传/发送失败或结果不明；接口不会自动重试。
 
-`GET http://127.0.0.1:8765/health` 返回队列、Muse、cookie 兜底和 typing 状态。队列字段包含 `queue_pending`、`queue_pending_limit`、`queue_pending_remaining`、`queue_backpressure`、`queue_ambiguous`、`outbound_queue` 及上限。网络诊断包含 `last_safe_error`、各通道的 `last_failure_stage`、`last_failure_status` 和 `next_retry_s`。MCP 字段包含 `mcp_server_enabled`、`mcp_server_status`、`mcp_delivery_queued`、`mcp_delivery_sending`、`mcp_delivery_delivered`、`mcp_delivery_ambiguous` 及配置上限/余量。进程还会每 15 秒原子写 `/data/heartbeat.json`；`wechat-muse-bridge healthcheck --max-age 90` 供镜像健康检查使用。
+`GET http://127.0.0.1:8765/health` 返回队列、Muse、cookie 兜底和 typing 状态。队列字段包含 `queue_pending`、`queue_pending_limit`、`queue_pending_remaining`、`queue_backpressure`、`queue_ambiguous`、`outbound_queue` 及上限。网络诊断包含 `last_safe_error`、各通道的 `last_failure_stage`、`last_failure_status` 和 `next_retry_s`。MCP 字段包含 `mcp_enabled`、`mcp_server_enabled`、`mcp_server_status`、`mcp_delivery_queued`、`mcp_delivery_sending`、`mcp_delivery_delivered`、`mcp_delivery_ambiguous` 及配置上限/余量。进程还会每 15 秒原子写 `/data/heartbeat.json`；`wechat-muse-bridge healthcheck --max-age 90` 供镜像健康检查使用。
 
 ## MCP 接口：绕过微信直发 Muse
 
-桥进程可提供一个小型 MCP server，允许外部 MCP client 不经微信，把文字直接发进指定 Muse 会话。`MCP_TOKEN` 为空或 `MCP_PORT=0` 时不会启动 MCP 监听，并在日志中说明原因（默认 fail closed）。
+桥进程可提供一个小型 MCP server，允许外部 MCP client 不经微信，把文字直接发进指定 Muse 会话。该监听默认关闭，只有显式配置 `MCP_ENABLED=on`（也接受大小写不敏感的 `true`/`1`）**且** `MCP_TOKEN` 非空、`MCP_PORT` 非 `0` 时才启动。只配置 `MCP_TOKEN` 不会开启。`MCP_ENABLED` 为其他无效值时按关闭处理并记 warning。开关开启但缺少 token 时保持 fail closed，不启动监听，日志明确报错，桥其余功能照常运行。关闭 MCP 不影响微信收发、设备工具、`/health` 或 `/push`。
 
 接口为无状态 Streamable HTTP：`POST /mcp`，返回普通 JSON 响应（不提供服务端主动 SSE 流）。支持 `initialize` 握手、`tools/list`、`tools/call`，兼容协议版本 `2024-11-05`、`2025-03-26`、`2025-06-18`、`2025-11-25`；有意不实现 resources、prompts、sampling、subscriptions 和 SSE 流。
 
@@ -493,6 +494,7 @@ MUSE_WEB_KEEPALIVE_S=600
 请使用足够长的随机 token，并保持环境文件权限为 `0600`：
 
 ```dotenv
+MCP_ENABLED=on
 MCP_TOKEN=replace-with-long-random-token
 MCP_HOST=127.0.0.1
 MCP_PORT=8766

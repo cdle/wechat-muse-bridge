@@ -266,6 +266,8 @@ def test_mcp_settings_fail_closed_and_validate_bounds(tmp_path: Path) -> None:
         "PUSH_PORT": "8765",
     }
     settings = Settings.from_env(env)
+    assert settings.mcp_switch_enabled is False
+    assert settings.mcp_switch_invalid is False
     assert settings.mcp_enabled is False
     assert settings.mcp_host == "127.0.0.1"
     assert settings.mcp_port == 8766
@@ -276,6 +278,10 @@ def test_mcp_settings_fail_closed_and_validate_bounds(tmp_path: Path) -> None:
     enabled = dict(env)
     enabled["MCP_TOKEN"] = TOKEN
     enabled["MCP_HOST"] = "0.0.0.0"
+    configured = Settings.from_env(enabled)
+    assert configured.mcp_enabled is False
+
+    enabled["MCP_ENABLED"] = "on"
     configured = Settings.from_env(enabled)
     assert configured.mcp_enabled is True
     assert configured.mcp_loopback_only is False
@@ -315,6 +321,60 @@ def test_mcp_settings_fail_closed_and_validate_bounds(tmp_path: Path) -> None:
     invalid_host["MCP_HOST"] = "bad host"
     with pytest.raises(ValueError, match="MCP_HOST"):
         Settings.from_env(invalid_host)
+
+
+@pytest.mark.parametrize("value", ["on", "ON", " true ", "1"])
+def test_mcp_enabled_switch_accepts_explicit_enable_values(
+    tmp_path: Path,
+    value: str,
+) -> None:
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": DEFAULT_SESSION,
+            "MCP_TOKEN": TOKEN,
+            "MCP_ENABLED": value,
+        }
+    )
+    assert settings.mcp_switch_enabled is True
+    assert settings.mcp_switch_invalid is False
+    assert settings.mcp_enabled is True
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " false ", "0"])
+def test_mcp_enabled_switch_accepts_explicit_disable_values(
+    tmp_path: Path,
+    value: str,
+) -> None:
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": DEFAULT_SESSION,
+            "MCP_TOKEN": TOKEN,
+            "MCP_ENABLED": value,
+        }
+    )
+    assert settings.mcp_switch_enabled is False
+    assert settings.mcp_switch_invalid is False
+    assert settings.mcp_enabled is False
+
+
+@pytest.mark.parametrize("value", ["", "yes", "enabled", "2"])
+def test_mcp_enabled_switch_treats_unknown_values_as_disabled(
+    tmp_path: Path,
+    value: str,
+) -> None:
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": DEFAULT_SESSION,
+            "MCP_TOKEN": TOKEN,
+            "MCP_ENABLED": value,
+        }
+    )
+    assert settings.mcp_switch_enabled is False
+    assert settings.mcp_switch_invalid is True
+    assert settings.mcp_enabled is False
 
 
 @pytest.mark.asyncio
@@ -505,6 +565,8 @@ async def test_mcp_health_is_sanitized_and_default_session_enables_forwarding(
             assert health["isError"] is False
             data = health["structuredContent"]
             assert data["muse_connected"] is True
+            assert data["mcp_enabled"] is True
+            assert data["mcp_server_enabled"] is True
             assert data["mcp_server_status"] == "running"
             assert "mcp_delivery_delivered" in data
             assert secret_vm not in health["content"][0]["text"]

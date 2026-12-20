@@ -536,7 +536,8 @@ All runtime settings come from environment variables.
 | `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN base URL |
 | `PUSH_HOST` | `127.0.0.1` | Loopback host for `/health` and `/push` only |
 | `PUSH_PORT` | `8765` | Local HTTP port; `0` disables the server |
-| `MCP_TOKEN` | empty | Bearer token for `/mcp`; empty disables the MCP server (fail closed) |
+| `MCP_ENABLED` | `off` | Explicit MCP switch; only `on`/`true`/`1` enables it (case-insensitive) |
+| `MCP_TOKEN` | empty | Bearer token for `/mcp`; required together with `MCP_ENABLED=on` |
 | `MCP_HOST` | `127.0.0.1` | MCP bind host; change explicitly for LAN or container publishing |
 | `MCP_PORT` | `8766` | Independent MCP HTTP port; `0` disables it and must differ from `PUSH_PORT` |
 | `MCP_MAX_BODY_BYTES` | `65536` | Maximum MCP request body size |
@@ -676,7 +677,7 @@ state. Its bounded-queue fields include `queue_pending`,
 `queue_ambiguous`, `outbound_queue`, and their limits. Network diagnostics
 include `last_safe_error`, per-channel `last_failure_stage`,
 `last_failure_status`, and `next_retry_s`. MCP fields include
-`mcp_server_enabled`, `mcp_server_status`, `mcp_delivery_queued`,
+`mcp_enabled`, `mcp_server_enabled`, `mcp_server_status`, `mcp_delivery_queued`,
 `mcp_delivery_sending`, `mcp_delivery_delivered`, `mcp_delivery_ambiguous`,
 and their configured limit/remaining count. The process also writes
 `/data/heartbeat.json` atomically every 15 seconds;
@@ -686,9 +687,14 @@ check.
 ## MCP server: direct Muse sends
 
 The bridge can run a small MCP server so an external MCP client can send text
-directly into a Muse conversation without going through WeChat. It is disabled
-unless `MCP_TOKEN` is non-empty; an empty token or `MCP_PORT=0` means no MCP
-listener is started, and the bridge logs the reason.
+directly into a Muse conversation without going through WeChat. The listener is
+off by default. It starts only when `MCP_ENABLED` is explicitly `on`, `true`, or
+`1` (case-insensitive) **and** `MCP_TOKEN` is non-empty, with a non-zero
+`MCP_PORT`. Setting only `MCP_TOKEN` never starts it. An invalid `MCP_ENABLED`
+value is treated as off and logs a warning. If the switch is on but the token
+is missing, the server stays stopped fail-closed and the rest of the bridge
+continues normally. Disabling MCP does not affect WeChat, device tools,
+`/health`, or `/push`.
 
 The endpoint is stateless Streamable HTTP at `POST /mcp`. It returns ordinary
 JSON responses (no server-initiated SSE stream) and supports the initialize
@@ -861,6 +867,7 @@ with any pending batch in one send.
 Use a long random token and keep the environment file private (`0600`):
 
 ```dotenv
+MCP_ENABLED=on
 MCP_TOKEN=replace-with-long-random-token
 MCP_HOST=127.0.0.1
 MCP_PORT=8766

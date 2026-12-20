@@ -118,13 +118,10 @@ def runtime_settings(tmp_path: Path) -> Settings:
     )
 
 
-@pytest.mark.asyncio
-async def test_run_service_wires_tasks_heartbeat_and_shutdown(
-    tmp_path: Path,
+async def _start_service_until_heartbeat(
+    settings: Settings,
     monkeypatch,
-    capsys,
-) -> None:
-    settings = runtime_settings(tmp_path)
+) -> tuple[asyncio.Task[int], asyncio.Event, dict[str, Any]]:
     settings.ensure_directories()
     atomic_write_json(
         settings.wechat_dir / "session.json",
@@ -139,23 +136,206 @@ async def test_run_service_wires_tasks_heartbeat_and_shutdown(
     monkeypatch.setattr(runtime, "MuseClient", FakeMuse)
     stop = asyncio.Event()
     service = asyncio.create_task(run_service_for_test(settings, stop))
+    heartbeat: Any = None
     for _ in range(100):
         heartbeat = read_json(settings.state_dir / "heartbeat.json", None)
         if isinstance(heartbeat, dict) and heartbeat.get("ok") is True:
             break
         await asyncio.sleep(0.01)
-    heartbeat = read_json(settings.state_dir / "heartbeat.json", None)
     assert isinstance(heartbeat, dict)
+    return service, stop, heartbeat
+
+
+@pytest.mark.asyncio
+async def test_run_service_wires_tasks_heartbeat_and_shutdown(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    settings = runtime_settings(tmp_path)
+    service, stop, heartbeat = await _start_service_until_heartbeat(
+        settings,
+        monkeypatch,
+    )
     assert heartbeat["muse_connected"] is True
     assert heartbeat["queue_pending"] == 0
+    assert heartbeat["mcp_enabled"] is False
     assert heartbeat["mcp_server_enabled"] is False
-    assert heartbeat["mcp_server_status"] == "disabled_no_token"
+    assert heartbeat["mcp_server_status"] == "disabled_by_flag"
     assert heartbeat["mcp_delivery_queued"] == 0
     assert heartbeat["mcp_batches_pending"] == 0
     assert heartbeat["mcp_batches_next_flush_at"] is None
-    assert "MCP server disabled" in capsys.readouterr().err
+    assert "MCP disabled by MCP_ENABLED" in capsys.readouterr().err
     stop.set()
     assert await asyncio.wait_for(service, timeout=3.0) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_enabled_value",
+    [None, "off"],
+    ids=["unset", "off"],
+)
+async def test_mcp_switch_off_with_token_does_not_start_listener(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    mcp_enabled_value: str | None,
+) -> None:
+    token_fixture = "fixture-gadget-token-fixture"
+    env = {
+        "BRIDGE_STATE_DIR": str(tmp_path),
+        "MUSE_SESSION_ID": "session-fixed",
+        "WECHAT_OWNER_IDS": "owner",
+        "PUSH_PORT": "0",
+        "MCP_TOKEN": token_fixture,
+    }
+    if mcp_enabled_value is not None:
+        env["MCP_ENABLED"] = mcp_enabled_value
+    settings = Settings.from_env(env)
+
+    def unexpected_server(**kwargs: Any) -> None:
+        raise AssertionError("disabled MCP server must not be constructed")
+
+    monkeypatch.setattr(runtime, "McpServer", unexpected_server)
+    service, stop, heartbeat = await _start_service_until_heartbeat(
+        settings,
+        monkeypatch,
+    )
+    try:
+        assert heartbeat["mcp_enabled"] is False
+        assert heartbeat["mcp_server_enabled"] is False
+        assert heartbeat["mcp_server_status"] == "disabled_by_flag"
+        assert heartbeat["queue_pending"] == 0
+        output = capsys.readouterr().err
+        assert "MCP disabled by MCP_ENABLED" in output
+        assert token_fixture not in output
+    finally:
+        stop.set()
+        assert await asyncio.wait_for(service, timeout=3.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_mcp_switch_on_without_token_stays_disabled_and_service_runs(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": "session-fixed",
+            "WECHAT_OWNER_IDS": "owner",
+            "PUSH_PORT": "0",
+            "MCP_ENABLED": "on",
+            "MCP_TOKEN": "",
+        }
+    )
+
+    def unexpected_server(**kwargs: Any) -> None:
+        raise AssertionError("MCP without a token must not be constructed")
+
+    monkeypatch.setattr(runtime, "McpServer", unexpected_server)
+    service, stop, heartbeat = await _start_service_until_heartbeat(
+        settings,
+        monkeypatch,
+    )
+    try:
+        assert heartbeat["mcp_enabled"] is False
+        assert heartbeat["mcp_server_enabled"] is False
+        assert heartbeat["mcp_server_status"] == "disabled_no_token"
+        output = capsys.readouterr().err
+        assert "MCP_TOKEN is missing" in output
+        assert "fail closed" in output
+    finally:
+        stop.set()
+        assert await asyncio.wait_for(service, timeout=3.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_mcp_switch_invalid_value_warns_and_stays_disabled(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": "session-fixed",
+            "WECHAT_OWNER_IDS": "owner",
+            "PUSH_PORT": "0",
+            "MCP_ENABLED": "sometimes",
+            "MCP_TOKEN": "fixture-token-fixture",
+        }
+    )
+    assert settings.mcp_switch_invalid is True
+
+    def unexpected_server(**kwargs: Any) -> None:
+        raise AssertionError("invalid MCP switch must not start a server")
+
+    monkeypatch.setattr(runtime, "McpServer", unexpected_server)
+    service, stop, heartbeat = await _start_service_until_heartbeat(
+        settings,
+        monkeypatch,
+    )
+    try:
+        assert heartbeat["mcp_enabled"] is False
+        assert heartbeat["mcp_server_status"] == "disabled_by_flag"
+        output = capsys.readouterr().err
+        assert "MCP_ENABLED value is invalid" in output
+        assert "MCP disabled by MCP_ENABLED" in output
+    finally:
+        stop.set()
+        assert await asyncio.wait_for(service, timeout=3.0) == 0
+
+
+@pytest.mark.asyncio
+async def test_mcp_switch_on_with_token_starts_configured_server(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    token_fixture = "fixture-token-fixture"
+    settings = Settings.from_env(
+        {
+            "BRIDGE_STATE_DIR": str(tmp_path),
+            "MUSE_SESSION_ID": "session-fixed",
+            "WECHAT_OWNER_IDS": "owner",
+            "PUSH_PORT": "0",
+            "MCP_ENABLED": "TRUE",
+            "MCP_TOKEN": token_fixture,
+            "MCP_PORT": "18766",
+        }
+    )
+    instances: list[Any] = []
+
+    class FakeMcpServer:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.port = int(kwargs["port"])
+            self.running = False
+            instances.append(self)
+
+        async def start(self) -> None:
+            self.running = True
+
+        async def stop(self) -> None:
+            self.running = False
+
+    monkeypatch.setattr(runtime, "McpServer", FakeMcpServer)
+    service, stop, heartbeat = await _start_service_until_heartbeat(
+        settings,
+        monkeypatch,
+    )
+    try:
+        assert heartbeat["mcp_enabled"] is True
+        assert heartbeat["mcp_server_enabled"] is True
+        assert heartbeat["mcp_server_status"] == "running"
+        assert len(instances) == 1
+        assert instances[0].kwargs["token"] == token_fixture
+    finally:
+        stop.set()
+        assert await asyncio.wait_for(service, timeout=3.0) == 0
+    assert instances[0].running is False
 
 
 @pytest.mark.asyncio

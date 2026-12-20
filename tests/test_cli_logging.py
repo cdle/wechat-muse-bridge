@@ -52,6 +52,12 @@ def test_doctor_and_healthcheck(tmp_path: Path, monkeypatch, capsys) -> None:
     monkeypatch.setenv("MCP_TOKEN", fake_mcp_token)
     assert main(["doctor"]) == 0
     mcp_output = capsys.readouterr().out
+    assert "MCP：关闭" in mcp_output
+    assert fake_mcp_token not in mcp_output
+
+    monkeypatch.setenv("MCP_ENABLED", "on")
+    assert main(["doctor"]) == 0
+    mcp_output = capsys.readouterr().out
     assert "MCP：开启" in mcp_output
     assert fake_mcp_token not in mcp_output
 

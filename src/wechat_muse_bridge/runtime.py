@@ -615,10 +615,20 @@ async def run_service(
 
     mcp_server: Optional[McpServer] = None
     mcp_server_status = "disabled"
-    if not settings.mcp_token:
-        mcp_server_status = "disabled_no_token"
+    if settings.mcp_switch_invalid:
+        mcp_server_status = "disabled_by_flag"
         log.warning(
-            "MCP server disabled (reason=missing_token, fail_closed=true)"
+            "MCP_ENABLED value is invalid; expected on/true/1 or "
+            "off/false/0; MCP disabled by MCP_ENABLED"
+        )
+    elif not settings.mcp_switch_enabled:
+        mcp_server_status = "disabled_by_flag"
+        log.info("MCP disabled by MCP_ENABLED")
+    elif not settings.mcp_token:
+        mcp_server_status = "disabled_no_token"
+        log.error(
+            "MCP_ENABLED is on but MCP_TOKEN is missing; "
+            "MCP server disabled (fail closed)"
         )
     elif settings.mcp_port == 0:
         mcp_server_status = "disabled_port_zero"
@@ -674,9 +684,11 @@ async def run_service(
 
     def mcp_health_fields() -> Dict[str, Any]:
         fields = dict(mcp_batches.stats())
-        fields["mcp_server_enabled"] = bool(
+        active = bool(
             mcp_server is not None and mcp_server.running
         )
+        fields["mcp_enabled"] = active
+        fields["mcp_server_enabled"] = active
         fields["mcp_server_status"] = mcp_server_status
         return fields
 
