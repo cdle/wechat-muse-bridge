@@ -45,6 +45,7 @@ from .storage import (
     ContextStore,
     DurableInbox,
     JsonRecordStore,
+    SeenStore,
     atomic_write_json,
     ensure_private_dir,
     read_json,
@@ -1106,8 +1107,29 @@ class MuseReplyRouter:
     def _claim(self, key: str) -> bool:
         if self.outbound_seen.get(key) is not None:
             return False
-        self.outbound_seen.put(key, {"handled_at": self._clock()})
+        self.outbound_seen.put(
+            key,
+            {"handled_at": self._clock(), "state": "claimed"},
+        )
         return True
+
+    def recover_interrupted_outbound(self) -> None:
+        for key, raw in self.outbound_seen.items():
+            if not key.startswith("assistant:") or not isinstance(raw, dict):
+                continue
+            if raw.get("state") not in {"claimed", "sending"}:
+                continue
+            record = dict(raw)
+            record["state"] = "ambiguous"
+            record["reason"] = "process_interrupted"
+            record["ambiguous_at"] = int(self._clock())
+            self.outbound_seen.put(key, record)
+            log.warning(
+                "WeChat outbound delivery ambiguous "
+                "(reply_id=%s, channel=wechat, result=ambiguous, "
+                "reason=process_interrupted)",
+                _safe_log_identifier(key.split(":", 1)[1]),
+            )
 
     @staticmethod
     def _event_parts(
@@ -1954,7 +1976,7 @@ class MuseReplyRouter:
                     )
                     log.info(
                         "presentation tunnel media delivered "
-                        "(kind=%s, host=%s, status=200, via=%s)",
+                        "(kind=%s, host=%s, status=200, via=%s, purpose=media)",
                         safe_kind,
                         host,
                         getattr(fetched, "via", "gadget") or "gadget",
@@ -2029,7 +2051,8 @@ class MuseReplyRouter:
                     log.warning(
                         "presentation tunnel media failed "
                         "(kind=%s, host=%s, own_vm=%s, status=%s, error=%s, "
-                        "fallback_status=%s, fallback_error=%s, fallback=push)",
+                        "fallback_status=%s, fallback_error=%s, "
+                        "fallback=push, purpose=media)",
                         safe_kind,
                         tunnel_host,
                         tunnel_own_vm,
@@ -2045,7 +2068,8 @@ class MuseReplyRouter:
                 else:
                     log.warning(
                         "presentation tunnel media failed "
-                        "(kind=%s, host=%s, own_vm=%s, status=%s, error=%s, fallback=push)",
+                        "(kind=%s, host=%s, own_vm=%s, status=%s, error=%s, "
+                        "fallback=push, purpose=media)",
                         safe_kind,
                         tunnel_host,
                         tunnel_own_vm,
@@ -2144,6 +2168,7 @@ class BridgeCoordinator:
         router: MuseReplyRouter,
         typing: TypingManager,
         quote_cache: JsonRecordStore,
+        delivered_seen: Optional[SeenStore] = None,
         save_active_owner: bool = True,
     ) -> None:
         self.settings = settings
@@ -2155,6 +2180,7 @@ class BridgeCoordinator:
         self.router = router
         self.typing = typing
         self.quote_cache = quote_cache
+        self.delivered_seen = delivered_seen
         self._save_active_owner = save_active_owner
         self.outbound_queue: asyncio.Queue[Optional[ReplyBatch]] = asyncio.Queue(
             maxsize=2000
@@ -2175,6 +2201,38 @@ class BridgeCoordinator:
         self._failed_streams: Dict[str, None] = {}
         self._background_tasks: set = set()
         self._presentation_lock = asyncio.Lock()
+        self._extra_health_provider: Optional[
+            Callable[[], Mapping[str, Any]]
+        ] = None
+
+    def _muse_channel(self) -> str:
+        value = getattr(self.muse, "active_channel", None)
+        if not isinstance(value, str) or not value:
+            value = getattr(self.muse, "backend_name", "unknown")
+        return value if isinstance(value, str) and value else "unknown"
+
+    def _was_inbound_delivered(self, message_id: str) -> bool:
+        return bool(
+            self.delivered_seen is not None
+            and message_id in self.delivered_seen
+        )
+
+    def _record_inbound_delivered(self, message_id: str) -> bool:
+        store = self.delivered_seen
+        if store is None:
+            return True
+        store.add(message_id)
+        try:
+            store.save()
+        except Exception as exc:
+            log.warning(
+                "WeChat inbound idempotency record could not be saved "
+                "(message_id=%s, error=%s)",
+                _safe_log_identifier(message_id),
+                type(exc).__name__,
+            )
+            return False
+        return True
 
     def set_active_owner(self, owner_id: str) -> None:
         if owner_id not in self.settings.wechat_owner_ids:
@@ -2188,6 +2246,26 @@ class BridgeCoordinator:
 
     def owner_provider(self) -> Optional[str]:
         return self.active_owner if self.forwarding_enabled else None
+
+    def enable_default_session_forwarding(self) -> None:
+        self.forwarding_enabled = True
+        if self.active_owner is None:
+            if len(self.settings.wechat_owner_ids) == 1:
+                self.set_active_owner(
+                    next(iter(self.settings.wechat_owner_ids))
+                )
+            else:
+                log.warning(
+                    "MCP sent to the default WeChat session, but no active "
+                    "owner is selected; the reply will not be forwarded until "
+                    "a whitelisted WeChat owner sends a message"
+                )
+
+    def set_extra_health_provider(
+        self,
+        provider: Optional[Callable[[], Mapping[str, Any]]],
+    ) -> None:
+        self._extra_health_provider = provider
 
     def notify_incoming(
         self,
@@ -2307,11 +2385,29 @@ class BridgeCoordinator:
 
     async def _send_batch(self, batch: ReplyBatch) -> bool:
         succeeded = True
+        failure_name = ""
         media_result = None
         first_send_started = False
         done_send_started = False
         quote_entries: List[Tuple[str, Dict[str, Any]]] = []
         debug_entries: List[Tuple[str, Dict[str, Any]]] = []
+        reply_key = ""
+        final_reply = False
+        if batch.source_id:
+            candidate_key = "assistant:" + batch.source_id
+            existing = self.router.outbound_seen.get(candidate_key)
+            if batch.streamed or isinstance(existing, dict):
+                reply_key = candidate_key
+                final_reply = (not batch.streamed) or batch.stream_final
+                if final_reply:
+                    record = (
+                        dict(existing)
+                        if isinstance(existing, dict)
+                        else {"handled_at": self.router._clock()}
+                    )
+                    record["state"] = "sending"
+                    record["started_at"] = int(time.time())
+                    self.router.outbound_seen.put(reply_key, record)
 
         def mark_first_send_start() -> bool:
             nonlocal first_send_started
@@ -2367,6 +2463,7 @@ class BridgeCoordinator:
                     try:
                         sent = await self.ilink.send_text(batch.owner_id, part)
                     except Exception as exc:
+                        failure_name = type(exc).__name__
                         log.warning("WeChat text delivery failed (%s)", type(exc).__name__)
                         succeeded = False
                         break
@@ -2397,6 +2494,7 @@ class BridgeCoordinator:
                         media_kind=action.media_kind,
                     )
                 except Exception as exc:
+                    failure_name = type(exc).__name__
                     log.warning("WeChat media delivery failed (%s)", type(exc).__name__)
                     succeeded = False
                     break
@@ -2423,6 +2521,29 @@ class BridgeCoordinator:
                             },
                         )
                     )
+        if reply_key:
+            existing = self.router.outbound_seen.get(reply_key)
+            record = (
+                dict(existing)
+                if isinstance(existing, dict)
+                else {"handled_at": self.router._clock()}
+            )
+            if succeeded:
+                if final_reply:
+                    record["state"] = "sent"
+                    record["sent_at"] = int(time.time())
+                    self.router.outbound_seen.put(reply_key, record)
+            else:
+                record["state"] = "ambiguous"
+                record["reason"] = "wechat_send_failed"
+                record["ambiguous_at"] = int(time.time())
+                self.router.outbound_seen.put(reply_key, record)
+                log.warning(
+                    "WeChat outbound delivery ambiguous "
+                    "(reply_id=%s, channel=wechat, result=ambiguous, error=%s)",
+                    _safe_log_identifier(batch.source_id),
+                    failure_name or "UnknownError",
+                )
         if succeeded and batch.done_received_at is not None:
             self.router.log_done_delivery_timing(
                 batch,
@@ -2482,6 +2603,40 @@ class BridgeCoordinator:
                         _safe_log_identifier(batch.source_id),
                         batch.stream_final,
                     )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning(
+                    "WeChat outbound batch failed unexpectedly; suppressing retry "
+                    "(reply_id=%s, result=ambiguous, error=%s)",
+                    _safe_log_identifier(batch.source_id or "none"),
+                    type(exc).__name__,
+                )
+                if batch.source_id:
+                    reply_key = "assistant:" + batch.source_id
+                    existing = self.router.outbound_seen.get(reply_key)
+                    if (
+                        isinstance(existing, dict)
+                        and existing.get("state") in {"claimed", "sending"}
+                    ):
+                        record = dict(existing)
+                        record["state"] = "ambiguous"
+                        record["reason"] = "outbound_worker_exception"
+                        record["ambiguous_at"] = int(time.time())
+                        try:
+                            self.router.outbound_seen.put(reply_key, record)
+                        except Exception as state_exc:
+                            log.warning(
+                                "WeChat outbound ambiguous state could not be "
+                                "persisted (reply_id=%s, error=%s)",
+                                _safe_log_identifier(batch.source_id),
+                                type(state_exc).__name__,
+                            )
+                if batch.streamed and batch.source_id:
+                    self._remember_failed_stream(batch.source_id)
+                    self.router.abort_stream_batch(batch.source_id)
+                if batch.finish_typing:
+                    self.typing.finish(batch.owner_id, count=1)
             finally:
                 self.outbound_queue.task_done()
 
@@ -2507,16 +2662,44 @@ class BridgeCoordinator:
 
     def health_snapshot(self) -> Dict[str, Any]:
         counts = self.inbox.counts()
+        queue_pending = counts["pending"]
+        queue_limit = self.inbox.max_pending
+        outbound_limit = self.outbound_queue.maxsize
+        outbound_records = [
+            value
+            for key, value in self.router.outbound_seen.items()
+            if key.startswith("assistant:") and isinstance(value, dict)
+        ]
         snapshot: Dict[str, Any] = {
             "ok": True,
             "wechat_logged_in": self.wechat_logged_in,
             "muse_connected": self.muse.connected,
             "muse_status": self.muse.status,
             "muse_vm_id": self.muse.vm_id_current,
-            "queue_pending": counts["pending"],
+            "last_safe_error": self.last_safe_error,
+            "queue_pending": queue_pending,
+            "queue_pending_limit": queue_limit,
+            "queue_pending_remaining": max(0, queue_limit - queue_pending),
+            "queue_backpressure": queue_pending >= queue_limit,
             "queue_ambiguous": counts["ambiguous"],
+            "queue_ambiguous_limit": self.inbox.max_ambiguous,
             "typing_pending": self.typing.pending_count(),
             "outbound_queue": self.outbound_queue.qsize(),
+            "outbound_queue_limit": outbound_limit,
+            "outbound_queue_remaining": max(
+                0, outbound_limit - self.outbound_queue.qsize()
+            ),
+            "outbound_in_flight": sum(
+                1
+                for value in outbound_records
+                if value.get("state") in {"claimed", "sending"}
+            ),
+            "outbound_ambiguous": sum(
+                1
+                for value in outbound_records
+                if value.get("state") == "ambiguous"
+            ),
+            "outbound_seen_limit": self.router.outbound_seen.max_items,
         }
         health_getter = getattr(self.muse, "health", None)
         if callable(health_getter):
@@ -2529,6 +2712,9 @@ class BridgeCoordinator:
                         "muse_auth_state",
                         "muse_chat_channel",
                         "muse_chat_channel_reason",
+                        "muse_last_failure_stage",
+                        "muse_last_failure_status",
+                        "muse_next_retry_s",
                         "muse_chat_fallback",
                         "muse_chat_fallback_active",
                         "muse_chat_fallback_degraded",
@@ -2536,6 +2722,15 @@ class BridgeCoordinator:
                         "muse_chat_fallback_last_keepalive_at",
                         "muse_chat_fallback_retry_delay_s",
                         "muse_chat_fallback_session",
+                        "muse_chat_primary_status",
+                        "muse_chat_primary_degraded",
+                        "muse_chat_primary_last_failure_stage",
+                        "muse_chat_primary_last_failure_status",
+                        "muse_chat_primary_next_retry_s",
+                        "muse_chat_fallback_status",
+                        "muse_chat_fallback_last_failure_stage",
+                        "muse_chat_fallback_last_failure_status",
+                        "muse_chat_fallback_next_retry_s",
                         "muse_web_last_keepalive_at",
                         "muse_web_retry_delay_s",
                         "muse_media_fallback",
@@ -2558,6 +2753,23 @@ class BridgeCoordinator:
             snapshot["muse_backend_degraded"]
             or snapshot.get("muse_media_fallback_degraded", False)
         )
+        if self._extra_health_provider is not None:
+            try:
+                extra = self._extra_health_provider()
+            except Exception as exc:
+                log.warning(
+                    "extra health provider failed (%s)",
+                    type(exc).__name__,
+                )
+                extra = {}
+            if isinstance(extra, Mapping):
+                for key, value in extra.items():
+                    if (
+                        isinstance(key, str)
+                        and key.startswith("mcp_")
+                        and not isinstance(value, (dict, list))
+                    ):
+                        snapshot[key] = value
         return snapshot
 
     async def inbox_worker(self, stop: asyncio.Event) -> None:
@@ -2585,6 +2797,16 @@ class BridgeCoordinator:
                 or not isinstance(message, dict)
             ):
                 self.inbox.mark_sent(message_id)
+                continue
+            if self._was_inbound_delivered(message_id):
+                log.info(
+                    "WeChat inbound duplicate already delivered; dropping "
+                    "(message_id=%s, channel=%s, purpose=chat)",
+                    _safe_log_identifier(message_id),
+                    self._muse_channel(),
+                )
+                self.inbox.mark_sent(message_id)
+                self.typing.finish(owner_id, message_id)
                 continue
             plain_text = _single_plain_text(message)
             resolution: Optional[ChoiceResolution] = None
@@ -2665,10 +2887,29 @@ class BridgeCoordinator:
                     message_id,
                     outcome="ok",
                 )
+                delivered_persisted = self._record_inbound_delivered(message_id)
+                if not delivered_persisted:
+                    self.inbox.mark_ambiguous(
+                        message_id,
+                        "delivered_state_persist_failed",
+                    )
+                    self.inbox.mark_ambiguous_notified(message_id)
+                    self.typing.finish(owner_id, message_id)
+                    log.warning(
+                        "WeChat inbound ACK was received but its durable "
+                        "idempotency record could not be saved; suppressing retry "
+                        "(message_id=%s, result=ambiguous, reason=delivered_state_persist_failed)",
+                        _safe_log_identifier(message_id),
+                    )
+                    continue
                 self.inbox.mark_sent(message_id)
                 if choice_consumed:
                     self.router.clear_choices()
-                log.info("inbound message accepted by Muse (ack present)")
+                log.info(
+                    "inbound message accepted by Muse "
+                    "(ack present, channel=%s, purpose=chat)",
+                    self._muse_channel(),
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2679,6 +2920,13 @@ class BridgeCoordinator:
                     self.router.clear_choices()
 
     async def _notify_and_mark(self, message_id: str, owner_id: str, reason: str) -> None:
+        log.warning(
+            "WeChat inbound delivery ambiguous "
+            "(message_id=%s, channel=%s, purpose=chat, reason=%s)",
+            _safe_log_identifier(message_id),
+            self._muse_channel(),
+            reason,
+        )
         self.typing.note_forward_complete(
             owner_id,
             message_id,

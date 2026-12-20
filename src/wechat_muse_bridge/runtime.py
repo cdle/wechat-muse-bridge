@@ -34,6 +34,13 @@ from .ilink_client import (
     load_ilink_session,
 )
 from .logging_setup import configure_logging
+from .mcp_batches import McpBatchService, McpBatchStore
+from .mcp_delivery import (
+    McpDeliveryService,
+    McpDeliveryStore,
+    normalize_session_id,
+)
+from .mcp_server import McpServer
 from .media import MessageConverter, build_transcriber
 from .muse_client import GadgetMuseBackend, MuseClient
 from .muse_web import WebMediaFallback, WebMuseBackend
@@ -41,6 +48,7 @@ from .push_server import PushServer
 from .storage import (
     ContextStore,
     DurableInbox,
+    InboxFull,
     JsonRecordStore,
     SeenStore,
     atomic_write_json,
@@ -70,6 +78,29 @@ async def _poll_loop(
             return
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+    async def pause_for_inbox_capacity() -> bool:
+        poller.rollback_uncommitted_cursor()
+        coordinator.wechat_logged_in = True
+        coordinator.last_safe_error = "inbox_backpressure"
+        log.warning(
+            "WeChat inbound queue is full; pausing getupdates "
+            "(pending_limit=%d, backpressure=paused)",
+            settings.max_queue_pending,
+        )
+        while not stop.is_set() and not coordinator.inbox.has_capacity():
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                pass
+        if stop.is_set():
+            return False
+        coordinator.last_safe_error = None
+        log.info(
+            "WeChat inbound queue has capacity again; resuming getupdates "
+            "(backpressure=resumed)"
+        )
+        return True
 
     try:
         while not stop.is_set():
@@ -123,7 +154,15 @@ async def _poll_loop(
                 break
 
             # fetch_once already advanced the in-memory cursor. Dispatch the
-            # next long poll before touching the previous response on disk.
+            # next long poll before touching the previous response on disk,
+            # but only when a conservative raw-message bound still fits in the
+            # durable queue. This avoids advancing the server cursor past a
+            # batch that would otherwise require rollback.
+            capacity_checker = getattr(poller, "has_capacity_for_fetch", None)
+            if callable(capacity_checker) and not capacity_checker(fetched):
+                if not await pause_for_inbox_capacity():
+                    break
+                continue
             next_fetch = asyncio.create_task(
                 poller.fetch_once(),
                 name="wechat-getupdates",
@@ -150,6 +189,11 @@ async def _poll_loop(
                     settings.wechat_owner_ids,
                     on_queued=notify_typing,
                 )
+            except InboxFull:
+                await cancel_next_fetch()
+                if not await pause_for_inbox_capacity():
+                    break
+                continue
             except asyncio.CancelledError:
                 await cancel_next_fetch()
                 raise
@@ -342,34 +386,47 @@ def make_muse_client(settings: Settings) -> MuseClient:
             backend=WebMuseBackend(
                 cookie_file=settings.muse_web_cookie_file,
                 keepalive_s=settings.muse_web_keepalive_s,
+                purpose="chat",
             ),
+            purpose="chat",
             **common,
         )
     if settings.muse_backend == "dual":
-        web_backend = WebMuseBackend(
-            cookie_file=settings.muse_web_cookie_file,
-            keepalive_s=settings.muse_web_keepalive_s,
-        )
         if settings.dual_chat_fallback:
+            web_backend = WebMuseBackend(
+                cookie_file=settings.muse_web_cookie_file,
+                keepalive_s=settings.muse_web_keepalive_s,
+                purpose="chat",
+            )
             return DualMuseClient(
                 MuseClient(
                     backend=GadgetMuseBackend(
                         settings.muse_credentials_dir,
                         device_tools=device_tools,
                     ),
+                    purpose="chat",
                     **common,
                 ),
                 MuseClient(
                     backend=web_backend,
+                    purpose="chat",
                     **common,
                 ),
+                gadget_failure_grace_s=settings.dual_gadget_failure_grace_s,
+                gadget_recovery_stable_s=settings.dual_gadget_recovery_stable_s,
             )
+        web_backend = WebMuseBackend(
+            cookie_file=settings.muse_web_cookie_file,
+            keepalive_s=settings.muse_web_keepalive_s,
+            purpose="media",
+        )
         return MuseClient(
             backend=GadgetMuseBackend(
                 settings.muse_credentials_dir,
                 device_tools=device_tools,
             ),
             media_fallback=WebMediaFallback(web_backend),
+            purpose="chat",
             **common,
         )
     return MuseClient(
@@ -377,6 +434,7 @@ def make_muse_client(settings: Settings) -> MuseClient:
             settings.muse_credentials_dir,
             device_tools=device_tools,
         ),
+        purpose="chat",
         **common,
     )
 
@@ -405,9 +463,44 @@ async def run_service(
         context_store=contexts,
         max_outbound_file_bytes=settings.max_outbound_file_bytes,
     )
-    inbox = DurableInbox(settings.queue_dir)
-    recovered = inbox.recover()
+    inbox = DurableInbox(
+        settings.queue_dir,
+        max_pending=settings.max_queue_pending,
+    )
     seen = SeenStore(settings.wechat_dir / "seen_ids.json")
+    inbound_delivered = SeenStore(
+        settings.wechat_dir / "inbound_delivered.json",
+        limit=5000,
+    )
+    recovered = inbox.recover()
+    reconciled_ids = {
+        str(item.get("id"))
+        for item in recovered["ambiguous"]
+        if item.get("id") is not None and str(item.get("id")) in inbound_delivered
+    }
+    for message_id in reconciled_ids:
+        inbox.mark_sent(message_id)
+    if reconciled_ids:
+        recovered["ambiguous"] = [
+            item
+            for item in recovered["ambiguous"]
+            if str(item.get("id")) not in reconciled_ids
+        ]
+        recovered["interrupted"] = [
+            item
+            for item in recovered["interrupted"]
+            if str(item.get("id")) not in reconciled_ids
+        ]
+        log.info(
+            "reconciled %d ambiguous inbound records from the delivered idempotency store",
+            len(reconciled_ids),
+        )
+    pruned_ambiguous = inbox.prune_ambiguous(max_items=2000)
+    if pruned_ambiguous:
+        log.info(
+            "pruned %d oldest ambiguous inbound idempotency records over the 2000-item cap",
+            pruned_ambiguous,
+        )
     poller = IlinkPoller(
         client=ilink,
         wechat_dir=settings.wechat_dir,
@@ -468,6 +561,7 @@ async def run_service(
         stream_min_flush_chars=settings.stream_min_flush_chars,
         stream_early_send_enabled=settings.stream_early_send_enabled,
     )
+    router.recover_interrupted_outbound()
     quote_cache = JsonRecordStore(
         settings.wechat_dir / "quote_cache.json", max_items=500
     )
@@ -481,8 +575,112 @@ async def run_service(
         router=router,
         typing=typing,
         quote_cache=quote_cache,
+        delivered_seen=inbound_delivered,
     )
     router.owner_provider = coordinator.owner_provider
+
+    try:
+        normalized_default_session: Optional[str] = normalize_session_id(
+            settings.muse_session_id
+        )
+    except ValueError:
+        normalized_default_session = None
+    mcp_store = McpDeliveryStore(
+        settings.state_dir / "mcp" / "deliveries",
+        max_records=settings.mcp_max_records,
+        terminal_ttl_s=settings.mcp_record_ttl_s,
+    )
+    mcp_delivery = McpDeliveryService(
+        muse=muse,
+        store=mcp_store,
+        request_timeout_s=settings.mcp_request_timeout_s,
+        max_attempts=settings.mcp_max_delivery_attempts,
+        default_session_id=normalized_default_session,
+        on_default_session_send=coordinator.enable_default_session_forwarding,
+    )
+    await mcp_delivery.start()
+    mcp_batch_store = McpBatchStore(
+        settings.state_dir / "mcp" / "batches",
+        max_records=settings.mcp_max_records,
+        terminal_ttl_s=settings.mcp_record_ttl_s,
+    )
+    mcp_batches = McpBatchService(
+        delivery=mcp_delivery,
+        store=mcp_batch_store,
+        max_messages=settings.mcp_batch_max_messages,
+        max_chars=settings.mcp_batch_max_chars,
+        request_timeout_s=settings.mcp_request_timeout_s,
+    )
+    await mcp_batches.start()
+
+    mcp_server: Optional[McpServer] = None
+    mcp_server_status = "disabled"
+    if not settings.mcp_token:
+        mcp_server_status = "disabled_no_token"
+        log.warning(
+            "MCP server disabled (reason=missing_token, fail_closed=true)"
+        )
+    elif settings.mcp_port == 0:
+        mcp_server_status = "disabled_port_zero"
+        log.info("MCP server disabled (reason=port_zero)")
+    else:
+        if len(settings.mcp_token) < 24:
+            log.warning(
+                "MCP_TOKEN is shorter than 24 characters; "
+                "use a long random token"
+            )
+        mcp_server = McpServer(
+            host=settings.mcp_host,
+            port=settings.mcp_port,
+            token=settings.mcp_token,
+            batches=mcp_batches,
+            health_handler=coordinator.health_snapshot,
+            default_session_id=settings.muse_session_id,
+            max_body_bytes=settings.mcp_max_body_bytes,
+            max_text_chars=settings.mcp_max_text_chars,
+            max_concurrency=settings.mcp_max_concurrency,
+            rate_limit_per_minute=settings.mcp_rate_limit_per_minute,
+            request_timeout_s=settings.mcp_request_timeout_s,
+        )
+        try:
+            await mcp_server.start()
+        except OSError as exc:
+            mcp_server = None
+            mcp_server_status = "bind_failed"
+            log.error(
+                "MCP server could not bind (host=%s, port=%d, "
+                "error=%s, errno=%s); WeChat bridge continues without MCP",
+                settings.mcp_host,
+                settings.mcp_port,
+                type(exc).__name__,
+                getattr(exc, "errno", None),
+            )
+        else:
+            mcp_server_status = "running"
+            if not settings.mcp_loopback_only:
+                log.warning(
+                    "MCP server is listening on a non-loopback host "
+                    "(host=%s, port=%d); restrict network access and use TLS "
+                    "for any public exposure",
+                    settings.mcp_host,
+                    mcp_server.port,
+                )
+            log.info(
+                "MCP server listening (host=%s, port=%d, path=/mcp, "
+                "auth=bearer, transport=streamable-http-json)",
+                settings.mcp_host,
+                mcp_server.port,
+            )
+
+    def mcp_health_fields() -> Dict[str, Any]:
+        fields = dict(mcp_batches.stats())
+        fields["mcp_server_enabled"] = bool(
+            mcp_server is not None and mcp_server.running
+        )
+        fields["mcp_server_status"] = mcp_server_status
+        return fields
+
+    coordinator.set_extra_health_provider(mcp_health_fields)
 
     push_server: Optional[PushServer] = None
     if settings.push_port != 0:
@@ -552,6 +750,8 @@ async def run_service(
         for signal_name in installed_signals:
             with contextlib.suppress(NotImplementedError):
                 loop.remove_signal_handler(signal_name)
+        if mcp_server is not None:
+            await mcp_server.stop()
         if push_server is not None:
             await push_server.stop()
         eager_shutdown = ("wechat-poll", "muse-events", "muse-event-worker", "heartbeat")
@@ -577,6 +777,8 @@ async def run_service(
             return_exceptions=True,
         )
         await typing.stop()
+        await mcp_batches.stop(timeout=10.0)
+        await mcp_delivery.stop(timeout=10.0)
         await muse.close()
         await media_fetcher.close()
         await ilink.close()

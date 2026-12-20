@@ -46,6 +46,7 @@ from wechat_muse_bridge.storage import (
     ContextStore,
     DurableInbox,
     JsonRecordStore,
+    SeenStore,
 )
 from wechat_muse_bridge.text import FilePolicy, WidgetRegistry
 
@@ -1473,6 +1474,111 @@ async def test_delivery_failure_halts_remaining_stream_without_retry(
     assert ilink.attempts == ["第一段。"]
     assert ilink.texts == []
     assert coordinator.typing.pending_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_outbound_reply_id_is_persistently_deduplicated_across_restart(
+    tmp_path: Path,
+) -> None:
+    event = {
+        "event": "message.assistant",
+        "payload": {
+            "message_id": "reply-persistent-once",
+            "session_id": "session-fixed",
+            "display_text": "same reply",
+        },
+    }
+    first_router = make_router(tmp_path)
+    first = await first_router.handle_event(event)
+    assert first is not None
+    assert [action.text for action in first.actions] == ["same reply"]
+    await first_router.media_fetcher.close()
+
+    restarted_router = make_router(tmp_path)
+    replay = await restarted_router.handle_event(event)
+    assert replay is None
+    await restarted_router.media_fetcher.close()
+
+
+@pytest.mark.asyncio
+async def test_outbound_delivery_failure_marks_ambiguous_and_never_resends(
+    tmp_path: Path,
+    caplog,
+) -> None:
+    class FailingIlink(FakeIlinkClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts: List[str] = []
+
+        async def send_text(
+            self,
+            owner_id: str,
+            text: str,
+            **kwargs: Any,
+        ) -> IlinkSendResult:
+            self.attempts.append(text)
+            raise TimeoutError("fixture response lost")
+
+    coordinator, _, _ = make_coordinator(tmp_path)
+    failing = FailingIlink()
+    coordinator.ilink = failing  # type: ignore[assignment]
+    coordinator.forwarding_enabled = True
+    coordinator.router.owner_provider = coordinator.owner_provider
+    caplog.set_level(logging.WARNING, logger="wechat_muse_bridge.bridge")
+    event = {
+        "event": "message.assistant",
+        "payload": {
+            "message_id": "reply-ambiguous-once",
+            "session_id": "session-fixed",
+            "display_text": "send once only",
+        },
+    }
+    worker = asyncio.create_task(coordinator.outbound_worker())
+    try:
+        await coordinator.handle_muse_event(event)
+        await asyncio.wait_for(coordinator.outbound_queue.join(), timeout=1.0)
+    finally:
+        await coordinator.outbound_queue.put(None)
+        await asyncio.gather(worker, return_exceptions=True)
+        await coordinator.typing.stop()
+
+    assert failing.attempts == ["send once only"]
+    record = coordinator.router.outbound_seen.get("assistant:reply-ambiguous-once")
+    assert isinstance(record, dict)
+    assert record["state"] == "ambiguous"
+    assert "WeChat outbound delivery ambiguous" in caplog.text
+    assert "result=ambiguous" in caplog.text
+    await coordinator.handle_muse_event(event)
+    assert failing.attempts == ["send once only"]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_outbound_claim_is_marked_ambiguous_on_restart(
+    tmp_path: Path,
+    caplog,
+) -> None:
+    event = {
+        "event": "message.assistant",
+        "payload": {
+            "message_id": "reply-interrupted-once",
+            "session_id": "session-fixed",
+            "display_text": "claimed before crash",
+        },
+    }
+    first_router = make_router(tmp_path)
+    assert await first_router.handle_event(event) is not None
+    await first_router.media_fetcher.close()
+
+    restarted_router = make_router(tmp_path)
+    caplog.set_level(logging.WARNING, logger="wechat_muse_bridge.bridge")
+    restarted_router.recover_interrupted_outbound()
+    record = restarted_router.outbound_seen.get("assistant:reply-interrupted-once")
+    assert isinstance(record, dict)
+    assert record["state"] == "ambiguous"
+    assert "WeChat outbound delivery ambiguous" in caplog.text
+    assert "reason=process_interrupted" in caplog.text
+    assert await restarted_router.handle_event(event) is None
+    await restarted_router.media_fetcher.close()
 
 
 @pytest.mark.asyncio
@@ -3258,6 +3364,8 @@ class QueueTestMuse:
 def make_queue_coordinator(
     tmp_path: Path,
     muse: Any,
+    *,
+    delivered_seen: Optional[SeenStore] = None,
 ) -> Tuple[BridgeCoordinator, FakeIlinkClient, DurableInbox, List[str]]:
     settings = make_settings(tmp_path)
     settings.ensure_directories()
@@ -3295,6 +3403,7 @@ def make_queue_coordinator(
             ),
         ),
         quote_cache=JsonRecordStore(tmp_path / "quotes.json", max_items=20),
+        delivered_seen=delivered_seen,
     )
     return coordinator, ilink, inbox, converted_calls
 
@@ -3344,6 +3453,15 @@ async def test_send_uncertain_is_never_retried(tmp_path: Path) -> None:
         await asyncio.sleep(0.01)
     assert inbox.counts() == {"pending": 0, "ambiguous": 1}
     assert len(muse.sent) == 1
+    again, _ = inbox.enqueue(
+        {
+            "message_id": "m-uncertain",
+            "from_user_id": "owner",
+            "item_list": [{"type": 1, "text_item": {"text": "execute once"}}],
+        },
+        "owner",
+    )
+    assert again is False
     notice = await asyncio.wait_for(coordinator.outbound_queue.get(), timeout=1)
     assert notice is not None
     assert "不会自动重发" in notice.actions[0].text
@@ -3353,6 +3471,142 @@ async def test_send_uncertain_is_never_retried(tmp_path: Path) -> None:
     stop.set()
     worker.cancel()
     await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_inbound_delivery_idempotency_survives_restart_and_replay(
+    tmp_path: Path,
+) -> None:
+    delivered_path = tmp_path / "inbound_delivered.json"
+    message = {
+        "message_id": "m-delivered-once",
+        "from_user_id": "owner",
+        "item_list": [{"type": 1, "text_item": {"text": "deliver once"}}],
+    }
+    first_muse = QueueTestMuse(connected=True)
+    first, _, first_inbox, _ = make_queue_coordinator(
+        tmp_path,
+        first_muse,
+        delivered_seen=SeenStore(delivered_path, limit=100),
+    )
+    first_inbox.enqueue(message, "owner")
+    stop = asyncio.Event()
+    worker = asyncio.create_task(first.inbox_worker(stop))
+    for _ in range(100):
+        if first_inbox.counts()["pending"] == 0:
+            break
+        await asyncio.sleep(0.01)
+    stop.set()
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+    assert first_muse.sent == [("deliver once", ())]
+
+    restarted_muse = QueueTestMuse(connected=True)
+    restarted, _, restarted_inbox, _ = make_queue_coordinator(
+        tmp_path,
+        restarted_muse,
+        delivered_seen=SeenStore(delivered_path, limit=100),
+    )
+    added, _ = restarted_inbox.enqueue(message, "owner")
+    assert added is True
+    stop = asyncio.Event()
+    worker = asyncio.create_task(restarted.inbox_worker(stop))
+    for _ in range(100):
+        if restarted_inbox.counts()["pending"] == 0:
+            break
+        await asyncio.sleep(0.01)
+    assert restarted_muse.sent == []
+    assert restarted_inbox.counts()["pending"] == 0
+    stop.set()
+    worker.cancel()
+    await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_inbound_ack_is_not_retried_if_delivered_state_cannot_persist(
+    tmp_path: Path,
+) -> None:
+    class FailingSeenStore(SeenStore):
+        def save(self) -> None:
+            raise OSError("fixture disk failure")
+
+    muse = QueueTestMuse(connected=True)
+    coordinator, _, inbox, _ = make_queue_coordinator(
+        tmp_path,
+        muse,
+        delivered_seen=FailingSeenStore(tmp_path / "delivered.json", limit=100),
+    )
+    inbox.enqueue(
+        {
+            "message_id": "m-ack-persist-fails",
+            "from_user_id": "owner",
+            "item_list": [{"type": 1, "text_item": {"text": "at most once"}}],
+        },
+        "owner",
+    )
+    stop = asyncio.Event()
+    worker = asyncio.create_task(coordinator.inbox_worker(stop))
+    try:
+        for _ in range(100):
+            if inbox.counts()["ambiguous"] == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert inbox.counts() == {"pending": 0, "ambiguous": 1}
+        assert muse.sent == [("at most once", ())]
+        await asyncio.sleep(0.05)
+        assert muse.sent == [("at most once", ())]
+    finally:
+        stop.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_outbound_worker_survives_unexpected_batch_error(
+    tmp_path: Path,
+) -> None:
+    coordinator, _, _ = make_coordinator(tmp_path)
+    calls: List[str] = []
+
+    async def flaky_send(batch: ReplyBatch) -> bool:
+        calls.append(batch.source_id)
+        if len(calls) == 1:
+            raise OSError("fixture disk failure")
+        return True
+
+    coordinator._send_batch = flaky_send  # type: ignore[method-assign]
+    coordinator.router.outbound_seen.put(
+        "assistant:first",
+        {"state": "claimed"},
+    )
+    worker = asyncio.create_task(coordinator.outbound_worker())
+    try:
+        await coordinator.outbound_queue.put(
+            ReplyBatch(
+                owner_id="owner",
+                actions=(OutboundAction(text="first"),),
+                source_id="first",
+            )
+        )
+        await coordinator.outbound_queue.put(
+            ReplyBatch(
+                owner_id="owner",
+                actions=(OutboundAction(text="second"),),
+                source_id="second",
+            )
+        )
+        await asyncio.wait_for(coordinator.outbound_queue.join(), timeout=1.0)
+        await coordinator.outbound_queue.put(None)
+        await asyncio.wait_for(worker, timeout=1.0)
+        assert calls == ["first", "second"]
+        failed_record = coordinator.router.outbound_seen.get("assistant:first")
+        assert isinstance(failed_record, dict)
+        assert failed_record["state"] == "ambiguous"
+        assert failed_record["reason"] == "outbound_worker_exception"
+    finally:
+        if not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -3566,6 +3820,10 @@ async def test_public_url_validator_and_loopback_binding_are_strict() -> None:
 
 def test_health_snapshot_reports_web_backend_degraded(tmp_path: Path) -> None:
     coordinator, _, muse = make_coordinator(tmp_path)
+    coordinator.router.outbound_seen.put(
+        "assistant:ambiguous",
+        {"state": "ambiguous"},
+    )
     muse.connected = True
     muse.status = "connected"
     muse.vm_id_current = "vm-test"
@@ -3575,6 +3833,9 @@ def test_health_snapshot_reports_web_backend_degraded(tmp_path: Path) -> None:
         "muse_auth_state": "expired",
         "muse_web_last_keepalive_at": None,
         "muse_web_retry_delay_s": 30.0,
+        "muse_last_failure_stage": "connect",
+        "muse_last_failure_status": 502,
+        "muse_next_retry_s": 8.0,
     }
     snapshot = coordinator.health_snapshot()
     assert snapshot["ok"] is True
@@ -3582,6 +3843,18 @@ def test_health_snapshot_reports_web_backend_degraded(tmp_path: Path) -> None:
     assert snapshot["muse_backend"] == "web"
     assert snapshot["muse_auth_state"] == "expired"
     assert snapshot["muse_web_retry_delay_s"] == 30.0
+    assert snapshot["muse_last_failure_stage"] == "connect"
+    assert snapshot["muse_last_failure_status"] == 502
+    assert snapshot["muse_next_retry_s"] == 8.0
+    assert snapshot["queue_pending"] == 0
+    assert snapshot["queue_pending_limit"] == 2000
+    assert snapshot["queue_pending_remaining"] == 2000
+    assert snapshot["queue_backpressure"] is False
+    assert snapshot["queue_ambiguous_limit"] == 2000
+    assert snapshot["outbound_queue_limit"] == 2000
+    assert snapshot["outbound_ambiguous"] == 1
+    assert snapshot["outbound_in_flight"] == 0
+    assert snapshot["outbound_seen_limit"] == 100
 
 
 def test_health_snapshot_reports_dual_media_fallback_degraded_separately(
@@ -3600,6 +3873,14 @@ def test_health_snapshot_reports_dual_media_fallback_degraded_separately(
         "muse_media_fallback_auth_state": "expired",
         "muse_media_fallback_last_keepalive_at": None,
         "muse_media_fallback_retry_delay_s": 60.0,
+        "muse_chat_primary_status": "disconnected",
+        "muse_chat_primary_last_failure_stage": "connect",
+        "muse_chat_primary_last_failure_status": 502,
+        "muse_chat_primary_next_retry_s": 4.0,
+        "muse_chat_fallback_status": "disconnected",
+        "muse_chat_fallback_last_failure_stage": "subscribe",
+        "muse_chat_fallback_last_failure_status": 502,
+        "muse_chat_fallback_next_retry_s": 8.0,
     }
     snapshot = coordinator.health_snapshot()
     assert snapshot["ok"] is True
@@ -3610,4 +3891,7 @@ def test_health_snapshot_reports_dual_media_fallback_degraded_separately(
     assert snapshot["muse_media_fallback_degraded"] is True
     assert snapshot["muse_media_fallback_auth_state"] == "expired"
     assert snapshot["muse_media_fallback_retry_delay_s"] == 60.0
+    assert snapshot["muse_chat_primary_last_failure_status"] == 502
+    assert snapshot["muse_chat_fallback_last_failure_stage"] == "subscribe"
+    assert snapshot["muse_chat_fallback_next_retry_s"] == 8.0
 

@@ -20,6 +20,7 @@ from wechat_muse_bridge.ilink_client import (
     IlinkApi,
     IlinkClient,
     IlinkPoller,
+    PollFetch,
     IlinkSession,
     MediaError,
     aes_ecb_decrypt,
@@ -30,7 +31,12 @@ from wechat_muse_bridge.ilink_client import (
     sanitize_filename,
     validate_download_url,
 )
-from wechat_muse_bridge.storage import ContextStore, DurableInbox, SeenStore
+from wechat_muse_bridge.storage import (
+    ContextStore,
+    DurableInbox,
+    InboxFull,
+    SeenStore,
+)
 
 BOT_AUTH_FIXTURE = "offline-bot-auth-one"
 BOT_AUTH_REFRESH_FIXTURE = "offline-bot-auth-two"
@@ -596,6 +602,54 @@ async def test_poller_filters_whitelist_and_deduplicates(tmp_path: Path) -> None
     await http_client.aclose()
 
 
+def test_poller_builds_deterministic_fallback_id_when_server_id_is_missing(
+    tmp_path: Path,
+) -> None:
+    class UnusedClient:
+        pass
+
+    message = {
+        "from_user_id": "owner",
+        "message_type": 1,
+        "create_time": 120,
+        "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
+    }
+    contexts = ContextStore(tmp_path / "wechat" / "contexts.json")
+    inbox = DurableInbox(tmp_path / "queue")
+    poller = IlinkPoller(
+        client=UnusedClient(),  # type: ignore[arg-type]
+        wechat_dir=tmp_path / "wechat",
+        inbox=inbox,
+        seen=SeenStore(tmp_path / "wechat" / "seen.json"),
+        contexts=contexts,
+    )
+    first = poller.process_fetch(
+        PollFetch([message], "cursor-1", time.monotonic()),
+        frozenset({"owner"}),
+    )
+    assert len(first.queued) == 1
+    fallback_id = first.queued[0]["id"]
+    assert fallback_id.startswith("fallback-")
+    pending = inbox.list_pending()
+    assert pending[0]["id"] == fallback_id
+    assert pending[0]["message"]["message_id"] == fallback_id
+
+    replay = poller.process_fetch(
+        PollFetch([message], "cursor-2", time.monotonic()),
+        frozenset({"owner"}),
+    )
+    assert replay.queued == []
+    assert replay.dropped_duplicate == 1
+
+    later = dict(message, create_time=181)
+    different_window = poller.process_fetch(
+        PollFetch([later], "cursor-3", time.monotonic()),
+        frozenset({"owner"}),
+    )
+    assert len(different_window.queued) == 1
+    assert different_window.queued[0]["id"] != fallback_id
+
+
 @pytest.mark.asyncio
 async def test_poller_allows_one_inflight_fetch_and_commits_cursor_after_queue(
     tmp_path: Path,
@@ -729,6 +783,55 @@ async def test_poller_cursor_rollback_after_commit_failure_does_not_duplicate(
     assert (
         json.loads(poller.poll_path.read_text(encoding="utf-8"))["get_updates_buf"]
         == "cursor-1"
+    )
+
+
+def test_poller_stops_without_committing_when_durable_queue_is_full(
+    tmp_path: Path,
+) -> None:
+    class FakeClient:
+        api = object()
+
+    inbox = DurableInbox(tmp_path / "queue", max_pending=1)
+    inbox.enqueue({"message_id": "occupied"}, "owner")
+    seen = SeenStore(tmp_path / "wechat" / "seen.json")
+    poller = IlinkPoller(
+        client=FakeClient(),  # type: ignore[arg-type]
+        wechat_dir=tmp_path / "wechat",
+        inbox=inbox,
+        seen=seen,
+        contexts=ContextStore(tmp_path / "wechat" / "contexts.json"),
+    )
+    fetched = PollFetch(
+        [
+            {
+                "message_id": "waiting-for-capacity",
+                "from_user_id": "owner",
+                "message_type": 1,
+                "item_list": [{"type": 1, "text_item": {"text": "keep me"}}],
+            }
+        ],
+        "cursor-after-capacity",
+        time.monotonic(),
+    )
+    assert poller.has_capacity_for_fetch(fetched) is False
+
+    with pytest.raises(InboxFull):
+        poller.process_fetch(fetched, frozenset({"owner"}))
+    assert [item["id"] for item in inbox.list_pending()] == ["occupied"]
+    assert "waiting-for-capacity" not in seen
+    assert not poller.poll_path.exists()
+
+    inbox.mark_sent("occupied")
+    assert poller.has_capacity_for_fetch(fetched) is True
+    committed = poller.process_fetch(fetched, frozenset({"owner"}))
+    assert [item["id"] for item in committed.queued] == ["waiting-for-capacity"]
+    assert [item["id"] for item in inbox.list_pending()] == [
+        "waiting-for-capacity"
+    ]
+    assert (
+        json.loads(poller.poll_path.read_text(encoding="utf-8"))["get_updates_buf"]
+        == "cursor-after-capacity"
     )
 
 

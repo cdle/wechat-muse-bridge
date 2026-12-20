@@ -22,20 +22,27 @@ import httpx
 from musegadget.link_client import LinkSession
 from musegadget.noise import Header
 from websockets.asyncio.client import connect as websocket_connect
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import InvalidProxyStatus, InvalidStatus
 
 from .muse_client import (
     HANDSHAKE_TIMEOUT_S,
+    MUSE_NOISE_PATH,
     MuseAuthError,
     MuseBackend,
     MuseHttpError,
     MuseProtocolError,
     MuseTunnelMedia,
     MuseTunnelMediaError,
+    MuseTransportFailure,
+    MuseWakeResult,
     MuseUnavailable,
     MuseVM,
     TUNNEL_MEDIA_TIMEOUT_S,
+    WAKE_TIMEOUT_S,
     download_tunnel_media_from_session,
+    redacted_identifier,
+    retry_after_seconds,
+    safe_vm_state,
 )
 from .storage import ensure_private_dir
 
@@ -585,11 +592,38 @@ class WebNoiseSession(LinkSession):
             raise
         except InvalidStatus as exc:
             status = exc.response.status_code
-            raise ConnectionError(
-                f"Muse web Noise upgrade rejected (HTTP {status})"
+            raise MuseTransportFailure(
+                "Muse web Noise upgrade rejected",
+                backend="web",
+                phase="websocket_upgrade",
+                host=WEB_NOISE_HOST,
+                path=MUSE_NOISE_PATH,
+                status=status,
+                outcome="unreachable" if status in {502, 503, 504} else "rejected",
+                error="InvalidStatus",
+                wake_eligible=status in {502, 503, 504},
             ) from None
-        except Exception:
-            raise ConnectionError("Muse web Noise connection failed") from None
+        except InvalidProxyStatus as exc:
+            raise MuseTransportFailure(
+                "Muse web proxy rejected the WebSocket tunnel",
+                backend="web",
+                phase="proxy_connect",
+                host=WEB_NOISE_HOST,
+                path=MUSE_NOISE_PATH,
+                status=exc.response.status_code,
+                error="InvalidProxyStatus",
+                wake_eligible=False,
+            ) from None
+        except Exception as exc:
+            raise MuseTransportFailure(
+                "Muse web Noise connection failed",
+                backend="web",
+                phase="websocket_connect",
+                host=WEB_NOISE_HOST,
+                path=MUSE_NOISE_PATH,
+                error=type(exc).__name__,
+                wake_eligible=False,
+            ) from None
 
 
 def _valid_vm_id(value: Any) -> Optional[str]:
@@ -611,11 +645,12 @@ def parse_web_vms(data: Mapping[str, Any]) -> List[MuseVM]:
         if isinstance(raw_items, list):
             entries.extend(item for item in raw_items if isinstance(item, dict))
     top_vm = _valid_vm_id(data.get("vm_id"))
+    top_state = safe_vm_state(data.get("vm_state"))
     if top_vm and all(
         _valid_vm_id(item.get("vm_id") or item.get("id")) != top_vm
         for item in entries
     ):
-        entries.insert(0, {"vm_id": top_vm})
+        entries.insert(0, {"vm_id": top_vm, "vm_state": top_state})
     result: List[MuseVM] = []
     seen = set()
     for index, item in enumerate(entries):
@@ -625,6 +660,9 @@ def parse_web_vms(data: Mapping[str, Any]) -> List[MuseVM]:
         seen.add(vm_id)
         raw_name = item.get("vm_name") or item.get("name")
         name = raw_name.strip() if isinstance(raw_name, str) else ""
+        state = safe_vm_state(item.get("vm_state"))
+        if not state and vm_id == top_vm:
+            state = top_state
         result.append(
             MuseVM(
                 vm_id=vm_id,
@@ -637,6 +675,7 @@ def parse_web_vms(data: Mapping[str, Any]) -> List[MuseVM]:
                     or item.get("is_default") is True
                     or (index == 0 and len(entries) == 1)
                 ),
+                state=state,
             )
         )
     return result
@@ -645,6 +684,7 @@ def parse_web_vms(data: Mapping[str, Any]) -> List[MuseVM]:
 class WebMuseBackend(MuseBackend):
     name = "web"
     app_id = WEB_APP_ID
+    supports_wake = True
     device_id = None
     preferred_vm_id = None
 
@@ -657,6 +697,7 @@ class WebMuseBackend(MuseBackend):
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         api_base_url: str = WEB_API_BASE,
+        purpose: str = "chat",
     ) -> None:
         if keepalive_s < 0:
             raise ValueError("Muse web keepalive interval must not be negative")
@@ -671,6 +712,17 @@ class WebMuseBackend(MuseBackend):
             raise ValueError("Muse web API URL must be https://muse.ai")
         self.cookie_file = cookie_file
         self.keepalive_s = float(keepalive_s)
+        normalized_purpose = purpose.strip().lower() if isinstance(purpose, str) else ""
+        self.purpose = (
+            normalized_purpose
+            if 0 < len(normalized_purpose) <= 16
+            and all(
+                character.isascii()
+                and (character.isalnum() or character in {"_", "-"})
+                for character in normalized_purpose
+            )
+            else "chat"
+        )
         self._api_base_url = api_base_url.rstrip("/")
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(WEB_HTTP_TIMEOUT_S),
@@ -724,6 +776,21 @@ class WebMuseBackend(MuseBackend):
             "muse_auth_state": self._auth_state,
             "muse_web_last_keepalive_at": self._last_keepalive_at,
             "muse_web_retry_delay_s": self._retry_delay_s,
+            "muse_web_purpose": self.purpose,
+        }
+
+    def _api_headers(self, cookie_header: str) -> Dict[str, str]:
+        return {
+            "Accept": WEB_ACCEPT,
+            "Accept-Encoding": "gzip, deflate",
+            "Accept-Language": WEB_ACCEPT_LANGUAGE,
+            "Cookie": cookie_header,
+            "Origin": self._api_base_url,
+            "Referer": self._api_base_url + "/",
+            "User-Agent": WEB_USER_AGENT,
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
         }
 
     def _mark_degraded(
@@ -752,20 +819,24 @@ class WebMuseBackend(MuseBackend):
                 "Muse web API rejected cookies (endpoint=%s, status=%d, "
                 "reason=rejected); export fresh cookies from muse.ai, replace "
                 "the configured cookie file with mode 0600, and wait for the "
-                "next retry",
+                "next retry (channel=web, purpose=%s)",
                 endpoint,
                 status,
+                self.purpose,
             )
         elif expired:
             log.warning(
                 "Muse web cookies are expired or missing; export fresh cookies "
                 "from muse.ai, replace the configured cookie file with mode 0600, "
-                "and wait for the next retry"
+                "and wait for the next retry (channel=web, purpose=%s)",
+                self.purpose,
             )
         else:
             log.warning(
-                "Muse web authentication failed (%s); retrying with backoff",
+                "Muse web authentication failed (%s); retrying with backoff "
+                "(channel=web, purpose=%s)",
                 reason,
+                self.purpose,
             )
 
     def _mark_healthy(self) -> None:
@@ -776,7 +847,10 @@ class WebMuseBackend(MuseBackend):
         self._retry_delay_s = None
         self._keepalive_failures = 0
         if was_degraded:
-            log.info("Muse web authentication recovered")
+            log.info(
+                "Muse web authentication recovered (channel=web, purpose=%s)",
+                self.purpose,
+            )
 
     def _warn_if_broad_permissions(self, mode: int) -> None:
         if mode & 0o077 and not self._permission_warning_logged:
@@ -879,7 +953,8 @@ class WebMuseBackend(MuseBackend):
         log.info(
             "Muse web cookies rotated (updated=%d, removed=%d); "
             "updated_names=%s removed_names=%s removal_headers=%d "
-            "ignored_removal_names=%s rejected_headers=%d",
+            "ignored_removal_names=%s rejected_headers=%d "
+            "channel=web purpose=%s",
             updated,
             removed,
             _cookie_names(result.updated_keys),
@@ -887,6 +962,7 @@ class WebMuseBackend(MuseBackend):
             result.removal_headers,
             _cookie_names(result.ignored_removals),
             len(result.rejected),
+            self.purpose,
         )
 
     async def _request_json(
@@ -918,18 +994,7 @@ class WebMuseBackend(MuseBackend):
             raise MuseWebCookieError(
                 "no Muse web cookies apply to muse.ai; export fresh cookies"
             )
-        headers = {
-            "Accept": WEB_ACCEPT,
-            "Accept-Encoding": "gzip, deflate",
-            "Accept-Language": WEB_ACCEPT_LANGUAGE,
-            "Cookie": cookie_header,
-            "Origin": self._api_base_url,
-            "Referer": self._api_base_url + "/",
-            "User-Agent": WEB_USER_AGENT,
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-        }
+        headers = self._api_headers(cookie_header)
         request_kwargs: Dict[str, Any] = {}
         if payload is not None:
             request_kwargs["json"] = dict(payload)
@@ -989,6 +1054,76 @@ class WebMuseBackend(MuseBackend):
         if not vms:
             raise MuseProtocolError("Muse web session returned no VM")
         return vms
+
+    async def wake_vm(self, vm: MuseVM) -> Optional[MuseWakeResult]:
+        request_path = "/api/hatch/vm/wake"
+        api_host = (urlsplit(self._api_base_url).hostname or "").lower()
+        async with self._request_lock:
+            if self._closed:
+                return None
+            try:
+                cookies = self._ensure_cookies()
+            except Exception as exc:
+                log.warning(
+                    "Muse web VM wake skipped "
+                    "(host=%s, path=%s, error=%s, channel=web, purpose=%s)",
+                    api_host,
+                    request_path,
+                    type(exc).__name__,
+                    self.purpose,
+                )
+                return None
+            cookie_header = cookies_for_request(
+                cookies,
+                host=api_host,
+                path=request_path,
+                now=self._clock(),
+            )
+            if not cookie_header:
+                return None
+            try:
+                response = await self._client.request(
+                    "POST",
+                    self._api_base_url + request_path,
+                    headers=self._api_headers(cookie_header),
+                    json={"vm_id": vm.vm_id},
+                    timeout=WAKE_TIMEOUT_S,
+                    follow_redirects=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                log.warning(
+                    "Muse web VM wake request failed "
+                    "(host=%s, path=%s, status=none, error=%s, "
+                    "channel=web, purpose=%s)",
+                    api_host,
+                    request_path,
+                    type(exc).__name__,
+                    self.purpose,
+                )
+                return MuseWakeResult(status=None)
+            if 200 <= response.status_code < 300:
+                try:
+                    self._apply_response_cookies(
+                        response,
+                        request_host=api_host,
+                        request_path=request_path,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "Muse web VM wake could not save rotated cookies "
+                        "(%s, channel=web, purpose=%s)",
+                        type(exc).__name__,
+                        self.purpose,
+                    )
+            return MuseWakeResult(
+                status=response.status_code,
+                retry_after_s=retry_after_seconds(
+                    response.headers.get("Retry-After"),
+                    now=self._clock(),
+                ),
+            )
 
     async def _token_for(self, vm_id: str) -> Tuple[str, str]:
         now = self._clock()
@@ -1137,9 +1272,23 @@ class WebMediaFallback:
             vms = await self._backend.list_vms()
             selected = next((vm for vm in vms if vm.vm_id == vm_id), None)
             if selected is None:
+                log.warning(
+                    "Muse media tunnel selected VM unavailable "
+                    "(channel=web, purpose=media, candidates=%d, id_prefix=%s)",
+                    len(vms),
+                    redacted_identifier(vm_id, 8),
+                )
                 raise MuseTunnelMediaError(
                     "Muse web fallback does not include the current VM"
                 )
+            log.info(
+                "Muse web selected VM "
+                "(candidates=%d, id_prefix=%s, state=%s, "
+                "channel=web, purpose=media)",
+                len(vms),
+                redacted_identifier(selected.vm_id, 8),
+                selected.state or "unknown",
+            )
 
             session = await self._backend.create_session(selected)
             local_stop = asyncio.Event()
@@ -1160,12 +1309,41 @@ class WebMediaFallback:
                 with contextlib.suppress(BaseException):
                     await asyncio.gather(task, return_exceptions=True)
                 raise
-            except Exception:
+            except Exception as exc:
+                failure: BaseException = exc
+                session_error: Optional[BaseException] = None
+                if task.done() and not task.cancelled():
+                    with contextlib.suppress(BaseException):
+                        session_error = task.exception()
+                if isinstance(session_error, MuseTransportFailure):
+                    failure = session_error
+                if isinstance(failure, MuseTransportFailure):
+                    log.warning(
+                        "Muse media tunnel session failed "
+                        "(channel=%s, purpose=media, phase=%s, host=%s, "
+                        "path=%s, status=%s, outcome=%s, error=%s)",
+                        failure.backend,
+                        failure.phase,
+                        failure.host,
+                        failure.path,
+                        failure.status if failure.status is not None else "unknown",
+                        failure.outcome or "none",
+                        failure.error or type(failure).__name__,
+                    )
+                else:
+                    log.warning(
+                        "Muse media tunnel session failed "
+                        "(channel=web, purpose=media, phase=transport_ready, "
+                        "host=%s, path=%s, status=unknown, outcome=none, error=%s)",
+                        WEB_NOISE_HOST,
+                        MUSE_NOISE_PATH,
+                        type(failure).__name__,
+                    )
                 local_stop.set()
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await asyncio.gather(task, return_exceptions=True)
-                raise
+                raise failure
 
             self._session = session
             self._session_task = task

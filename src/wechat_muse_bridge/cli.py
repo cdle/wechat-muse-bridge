@@ -119,6 +119,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Muse web cookies 文件：{settings.muse_web_cookie_file}")
     print(f"安全文件根数量：{1 + len(settings.file_allowed_dirs)}")
     print(f"本地推送：{settings.push_host}:{settings.push_port}")
+    print(
+        "MCP："
+        f"{'开启' if settings.mcp_enabled else '关闭'}"
+        f"（{settings.mcp_host}:{settings.mcp_port}，"
+        f"token {'已配置' if settings.mcp_token else '未配置'}）"
+    )
     print(f"STT：{'开启' if settings.stt_enabled else '关闭'}")
     if not settings.device_tools_enabled:
         print("设备工具：关闭")

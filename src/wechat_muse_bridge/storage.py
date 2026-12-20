@@ -18,6 +18,10 @@ class StateError(RuntimeError):
     pass
 
 
+class InboxFull(StateError):
+    """The durable inbound queue reached its configured safety bound."""
+
+
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     with contextlib.suppress(OSError):
@@ -198,13 +202,28 @@ class DurableInbox:
     duplicate Muse execution.
     """
 
-    def __init__(self, queue_dir: Path) -> None:
+    def __init__(
+        self,
+        queue_dir: Path,
+        *,
+        max_pending: int = 2000,
+        max_ambiguous: int = 2000,
+    ) -> None:
+        if max_pending < 1:
+            raise ValueError("max_pending must be positive")
+        if max_ambiguous < 1:
+            raise ValueError("max_ambiguous must be positive")
         self.root = queue_dir
         self.pending_dir = queue_dir / "pending"
         self.ambiguous_dir = queue_dir / "ambiguous"
+        self.max_pending = max_pending
+        self.max_ambiguous = max_ambiguous
         ensure_private_dir(self.root)
         ensure_private_dir(self.pending_dir)
         ensure_private_dir(self.ambiguous_dir)
+        self._pending_files = {
+            path.name for path in self.pending_dir.glob("*.json")
+        }
 
     @staticmethod
     def _key(message_id: str) -> str:
@@ -229,6 +248,10 @@ class DurableInbox:
         path = self._pending_path(message_id)
         if path.exists() or self._ambiguous_path(message_id).exists():
             return False, message_id
+        if not self.has_capacity():
+            raise InboxFull(
+                f"durable inbound queue reached its {self.max_pending}-item limit"
+            )
         record = {
             "id": message_id,
             "owner_id": owner_id,
@@ -238,7 +261,14 @@ class DurableInbox:
             "attempted_at": None,
         }
         atomic_write_json(path, record)
+        self._pending_files.add(path.name)
         return True, message_id
+
+    def has_capacity(self) -> bool:
+        return len(self._pending_files) < self.max_pending
+
+    def capacity_remaining(self) -> int:
+        return max(0, self.max_pending - len(self._pending_files))
 
     def recover(self) -> Dict[str, List[Dict[str, Any]]]:
         pending: List[Dict[str, Any]] = []
@@ -264,6 +294,9 @@ class DurableInbox:
             item = self._read(path)
             if item and item.get("id"):
                 ambiguous.append(item)
+        self._pending_files = {
+            path.name for path in self.pending_dir.glob("*.json")
+        }
         pending.sort(key=lambda item: (item.get("created_at", 0), str(item.get("id"))))
         return {
             "pending": pending,
@@ -301,6 +334,9 @@ class DurableInbox:
     def mark_sent(self, message_id: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             self._pending_path(message_id).unlink()
+        self._pending_files.discard(self._pending_path(message_id).name)
+        with contextlib.suppress(FileNotFoundError):
+            self._ambiguous_path(message_id).unlink()
 
     def mark_ambiguous(self, message_id: str, reason: str) -> None:
         pending_path = self._pending_path(message_id)
@@ -310,9 +346,12 @@ class DurableInbox:
         item["state"] = "ambiguous"
         item["reason"] = reason
         item["notified"] = False
+        item["ambiguous_at"] = time.time()
         atomic_write_json(self._ambiguous_path(message_id), item)
         with contextlib.suppress(FileNotFoundError):
             pending_path.unlink()
+        self._pending_files.discard(pending_path.name)
+        self.prune_ambiguous(self.max_ambiguous)
 
     def ambiguous_to_notify(self) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
@@ -329,6 +368,33 @@ class DurableInbox:
         if item:
             item["notified"] = True
             atomic_write_json(path, item)
+
+    def prune_ambiguous(self, max_items: Optional[int] = None) -> int:
+        limit = self.max_ambiguous if max_items is None else max_items
+        if limit < 1:
+            return 0
+        entries: List[Tuple[float, Path]] = []
+        for path in self.ambiguous_dir.glob("*.json"):
+            item = self._read(path)
+            if not item:
+                continue
+            timestamp = item.get("ambiguous_at", item.get("created_at", 0))
+            entries.append(
+                (
+                    float(timestamp)
+                    if isinstance(timestamp, (int, float))
+                    and not isinstance(timestamp, bool)
+                    else 0.0,
+                    path,
+                )
+            )
+        entries.sort(key=lambda entry: (entry[0], entry[1].name))
+        removed = 0
+        for _, path in entries[:-limit]:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+                removed += 1
+        return removed
 
     def counts(self) -> Dict[str, int]:
         pending = sum(
@@ -354,6 +420,9 @@ class JsonRecordStore:
 
     def get(self, key: str) -> Any:
         return self._data.get(key)
+
+    def items(self) -> List[Tuple[str, Any]]:
+        return list(self._data.items())
 
     def put(self, key: str, value: Any) -> None:
         self._data.pop(key, None)

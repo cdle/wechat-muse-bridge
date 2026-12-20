@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 from musegadget.noise import Header
+from websockets.exceptions import InvalidProxyStatus, InvalidStatus
 
 from wechat_muse_bridge.config import Settings
 from wechat_muse_bridge.dual_client import DualMuseClient
@@ -20,7 +21,9 @@ from wechat_muse_bridge.muse_client import (
     MuseClient,
     MuseTunnelMedia,
     MuseTunnelMediaError,
+    MuseTransportFailure,
     MuseVM,
+    MuseWakeResult,
 )
 from wechat_muse_bridge.muse_web import (
     MuseWebCookieError,
@@ -1348,6 +1351,411 @@ async def test_web_media_fallback_starts_cookie_keepalive_task(
     assert not task.done()
     await fallback.close()
     assert task.done()
+
+
+@pytest.mark.asyncio
+async def test_web_media_fallback_logs_purpose_media_on_tunnel_failure(
+    tmp_path: Path,
+) -> None:
+    class FailingMediaSession:
+        def __init__(self) -> None:
+            self.finished = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> str:
+            self.finished.set()
+            raise MuseTransportFailure(
+                "Muse web Noise upgrade rejected",
+                backend="web",
+                phase="websocket_upgrade",
+                host="hatch.metaaivm.com",
+                path="/v1/noise",
+                status=502,
+                outcome="unreachable",
+                error="InvalidStatus",
+                wake_eligible=True,
+            )
+
+        async def wait_transport_ready(self, timeout: float = 20.0) -> None:
+            await self.finished.wait()
+            raise ConnectionError("Noise transport did not become ready")
+
+    class MediaBackend:
+        async def start(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def list_vms(self) -> List[MuseVM]:
+            return [
+                MuseVM(
+                    PRIMARY_VM_ID,
+                    "active",
+                    "wss://hatch.metaaivm.com/v1/noise",
+                    "",
+                    True,
+                    state="running",
+                )
+            ]
+
+        async def create_session(self, vm: MuseVM) -> FailingMediaSession:
+            return FailingMediaSession()
+
+    fallback = WebMediaFallback(MediaBackend())  # type: ignore[arg-type]
+    with _capture_logs() as logs:
+        with pytest.raises(MuseTransportFailure):
+            await fallback.download_tunnel_media(
+                f"https://{PRIMARY_VM_ID}.metaaivm.com/media/raw/x.png",
+                vm_id=PRIMARY_VM_ID,
+                destination_dir=tmp_path / "files",
+                max_bytes=1024,
+            )
+    text = "\n".join(logs)
+    assert "Muse web selected VM" in text
+    assert "channel=web, purpose=media" in text
+    assert "Muse media tunnel session failed" in text
+    assert "status=502" in text
+    assert "purpose=chat" not in text
+    await fallback.close()
+
+
+class _StatusResponse:
+    def __init__(self, status: int) -> None:
+        self.status_code = status
+
+
+@pytest.mark.asyncio
+async def test_web_noise_upgrade_keeps_gateway_502_separate_from_proxy_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = WebNoiseSession(
+        vm_id=PRIMARY_VM_ID,
+        auth_token=AUTH_FIXTURE,
+        notary_token=NOTARY_FIXTURE,
+    )
+
+    async def reject_upgrade(*args: Any, **kwargs: Any) -> Any:
+        raise InvalidStatus(_StatusResponse(502))
+
+    monkeypatch.setattr(
+        "wechat_muse_bridge.muse_web.websocket_connect",
+        reject_upgrade,
+    )
+    with pytest.raises(MuseTransportFailure) as gateway:
+        await session._open()
+    assert gateway.value.phase == "websocket_upgrade"
+    assert gateway.value.host == "hatch.metaaivm.com"
+    assert gateway.value.path == "/v1/noise"
+    assert gateway.value.status == 502
+    assert gateway.value.outcome == "unreachable"
+    assert gateway.value.wake_eligible is True
+    assert AUTH_FIXTURE not in str(gateway.value)
+    assert NOTARY_FIXTURE not in str(gateway.value)
+
+    async def reject_proxy(*args: Any, **kwargs: Any) -> Any:
+        raise InvalidProxyStatus(_StatusResponse(502))
+
+    monkeypatch.setattr(
+        "wechat_muse_bridge.muse_web.websocket_connect",
+        reject_proxy,
+    )
+    with pytest.raises(MuseTransportFailure) as proxy:
+        await session._open()
+    assert proxy.value.phase == "proxy_connect"
+    assert proxy.value.status == 502
+    assert proxy.value.error == "InvalidProxyStatus"
+    assert proxy.value.wake_eligible is False
+    assert AUTH_FIXTURE not in str(proxy.value)
+    assert NOTARY_FIXTURE not in str(proxy.value)
+
+
+class _ImmediateTransportFailure:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.finished = asyncio.Event()
+
+    async def run(self, stop: asyncio.Event) -> str:
+        self.finished.set()
+        raise self.error
+
+    async def wait_transport_ready(self, timeout: float = 20.0) -> None:
+        await self.finished.wait()
+        raise ConnectionError("Noise transport did not become ready")
+
+
+@pytest.mark.asyncio
+async def test_web_502_client_logs_details_and_wakes_without_leaking_ids(
+    tmp_path: Path,
+) -> None:
+    class Upgrade502Backend(MuseBackend):
+        name = "web"
+        app_id = "hatch-web"
+        supports_wake = True
+        preferred_vm_id = None
+
+        def __init__(self) -> None:
+            self.wake_calls: List[str] = []
+            self.wake_called = asyncio.Event()
+
+        async def list_vms(self) -> List[MuseVM]:
+            return [
+                MuseVM(
+                    PRIMARY_VM_ID,
+                    "active",
+                    "wss://hatch.metaaivm.com/v1/noise",
+                    "",
+                    True,
+                    state="running",
+                )
+            ]
+
+        async def create_session(self, vm: MuseVM) -> _ImmediateTransportFailure:
+            return _ImmediateTransportFailure(
+                MuseTransportFailure(
+                    "Muse web Noise upgrade rejected",
+                    backend="web",
+                    phase="websocket_upgrade",
+                    host="hatch.metaaivm.com",
+                    path="/v1/noise",
+                    status=502,
+                    outcome="unreachable",
+                    error="InvalidStatus",
+                    wake_eligible=True,
+                )
+            )
+
+        async def wake_vm(self, vm: MuseVM) -> MuseWakeResult:
+            self.wake_calls.append(vm.vm_id)
+            self.wake_called.set()
+            return MuseWakeResult(status=200)
+
+    backend = Upgrade502Backend()
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: 0.0,
+        wake_jitter=lambda: 0.0,
+    )
+    with _capture_logs() as logs:
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+        await asyncio.wait_for(backend.wake_called.wait(), 1.0)
+        if client._wake_tasks:
+            await asyncio.gather(*list(client._wake_tasks))
+    assert backend.wake_calls == [PRIMARY_VM_ID]
+    text = "\n".join(logs)
+    assert "Muse transport startup failed" in text
+    assert "backend=web, phase=websocket_upgrade" in text
+    assert "host=hatch.metaaivm.com, path=/v1/noise" in text
+    assert "status=502, outcome=unreachable, error=InvalidStatus" in text
+    assert "vm_state=running" in text
+    assert "id_prefix=vm-sampl..." in text
+    assert "wake=scheduled" in text
+    assert "purpose=chat" in text
+    assert "Muse VM wake requested" in text
+    assert PRIMARY_VM_ID not in text
+    assert AUTH_FIXTURE not in text
+    assert NOTARY_FIXTURE not in text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_502_wake_survives_transport_waiter_race(
+    tmp_path: Path,
+) -> None:
+    class RacingSession:
+        async def run(self, stop: asyncio.Event) -> str:
+            raise MuseTransportFailure(
+                "Muse web Noise upgrade rejected",
+                backend="web",
+                phase="websocket_upgrade",
+                host="hatch.metaaivm.com",
+                path="/v1/noise",
+                status=502,
+                outcome="unreachable",
+                error="InvalidStatus",
+                wake_eligible=True,
+            )
+
+        async def wait_transport_ready(self, timeout: float = 20.0) -> None:
+            raise ConnectionError("Noise transport did not become ready")
+
+    class Backend(MuseBackend):
+        name = "web"
+        app_id = "hatch-web"
+        supports_wake = True
+        preferred_vm_id = None
+
+        def __init__(self) -> None:
+            self.wake_calls: List[str] = []
+            self.wake_called = asyncio.Event()
+
+        async def list_vms(self) -> List[MuseVM]:
+            return [
+                MuseVM(
+                    PRIMARY_VM_ID,
+                    "active",
+                    "wss://hatch.metaaivm.com/v1/noise",
+                    "",
+                    True,
+                    state="running",
+                )
+            ]
+
+        async def create_session(self, vm: MuseVM) -> RacingSession:
+            return RacingSession()
+
+        async def wake_vm(self, vm: MuseVM) -> MuseWakeResult:
+            self.wake_calls.append(vm.vm_id)
+            self.wake_called.set()
+            return MuseWakeResult(status=200)
+
+    backend = Backend()
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: 0.0,
+        wake_jitter=lambda: 0.0,
+    )
+    with _capture_logs() as logs:
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+        await asyncio.wait_for(backend.wake_called.wait(), 1.0)
+        if client._wake_tasks:
+            await asyncio.gather(*list(client._wake_tasks))
+    assert backend.wake_calls == [PRIMARY_VM_ID]
+    text = "\n".join(logs)
+    assert "status=502, outcome=unreachable" in text
+    assert "wake=scheduled" in text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_suspended_vm_state_is_preserved_and_woken_proactively(
+    tmp_path: Path,
+) -> None:
+    parsed = parse_web_vms(
+        {
+            "vm_id": PRIMARY_VM_ID,
+            "vm_state": "SUSPENDED",
+        }
+    )
+    assert parsed[0].state == "suspended"
+
+    class SuspendedBackend(MuseBackend):
+        name = "web"
+        app_id = "hatch-web"
+        supports_wake = True
+        preferred_vm_id = None
+
+        def __init__(self) -> None:
+            self.wake_calls: List[str] = []
+            self.wake_called = asyncio.Event()
+
+        async def list_vms(self) -> List[MuseVM]:
+            return [
+                MuseVM(
+                    PRIMARY_VM_ID,
+                    "active",
+                    "wss://hatch.metaaivm.com/v1/noise",
+                    "",
+                    True,
+                    state="suspended",
+                )
+            ]
+
+        async def create_session(self, vm: MuseVM) -> _ReplySession:
+            return _ReplySession()
+
+        async def wake_vm(self, vm: MuseVM) -> MuseWakeResult:
+            self.wake_calls.append(vm.vm_id)
+            self.wake_called.set()
+            return MuseWakeResult(status=200)
+
+    backend = SuspendedBackend()
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: 0.0,
+        wake_jitter=lambda: 0.0,
+    )
+    with _capture_logs() as logs:
+        _, _, local_stop, _, session_task = await client._connect_once()
+        await asyncio.wait_for(backend.wake_called.wait(), 1.0)
+        if client._wake_tasks:
+            await asyncio.gather(*list(client._wake_tasks))
+        local_stop.set()
+        await asyncio.wait_for(session_task, 1.0)
+    assert backend.wake_calls == [PRIMARY_VM_ID]
+    text = "\n".join(logs)
+    assert "state=suspended" in text
+    assert "reason=vm_state_suspended" in text
+    assert "Muse VM wake requested" in text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_web_wake_failure_does_not_degrade_cookie_auth(
+    tmp_path: Path,
+) -> None:
+    cookie_file = tmp_path / "cookies-muse.txt"
+    _write_cookies(
+        cookie_file,
+        [".muse.ai\tTRUE\t/\tTRUE\t0\tsession\tcookie-secret"],
+    )
+    wake_requests: List[Dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/session":
+            return httpx.Response(
+                200,
+                json={"vm_id": PRIMARY_VM_ID, "vm_state": "RUNNING"},
+            )
+        if request.url.path == "/api/hatch/vm/wake":
+            wake_requests.append(
+                {
+                    "method": request.method,
+                    "cookie": request.headers.get("cookie", ""),
+                    "body": json.loads(request.content),
+                }
+            )
+            return httpx.Response(
+                503,
+                headers={"Retry-After": "45"},
+                json={"error": "busy"},
+            )
+        raise AssertionError("unexpected request")
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    backend = WebMuseBackend(
+        cookie_file=cookie_file,
+        keepalive_s=0,
+        client=http_client,
+        clock=lambda: 1000.0,
+    )
+    with _capture_logs() as logs:
+        vms = await backend.list_vms()
+        result = await backend.wake_vm(vms[0])
+    assert result is not None
+    assert result.status == 503
+    assert result.retry_after_s == 45.0
+    assert wake_requests == [
+        {
+            "method": "POST",
+            "cookie": "session=cookie-secret",
+            "body": {"vm_id": PRIMARY_VM_ID},
+        }
+    ]
+    health = backend.health()
+    assert health["muse_auth_state"] == "ok"
+    assert health["muse_backend_degraded"] is False
+    text = "\n".join(logs)
+    assert "cookie-secret" not in text
+    assert PRIMARY_VM_ID not in text
+    await http_client.aclose()
 
 
 def _settings(tmp_path: Path, *, backend: str, keepalive: str = "600") -> Settings:

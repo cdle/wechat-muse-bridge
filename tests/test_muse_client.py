@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -16,6 +18,7 @@ from wechat_muse_bridge.muse_client import (
     MAX_IMAGE_BYTES,
     MuseAccount,
     MuseAuthError,
+    MuseBackend,
     MuseClient,
     MuseCredentials,
     MuseHttpError,
@@ -25,6 +28,7 @@ from wechat_muse_bridge.muse_client import (
     MuseTunnelMediaError,
     MuseValidationError,
     MuseVM,
+    MuseWakeResult,
     NdjsonEventDecoder,
     build_chat_body,
     load_credentials,
@@ -32,6 +36,29 @@ from wechat_muse_bridge.muse_client import (
     select_vm,
 )
 from wechat_muse_bridge.muse_web import MuseWebCookieError
+
+
+class _LogHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.messages: List[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@contextlib.contextmanager
+def _capture_logs():
+    logger = logging.getLogger("wechat_muse_bridge")
+    handler = _LogHandler()
+    previous_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        yield handler.messages
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
 
 
 def write_credentials(directory: Path, *, node_id: str = "gadget-abcdef") -> None:
@@ -760,6 +787,15 @@ async def test_muse_send_builds_chat_stream_request_and_ack(tmp_path: Path) -> N
     assert payload["device_id"] == "gadget-abcdef"
     assert payload["items"][0] == {"type": "text", "text": "look"}
     assert payload["items"][1]["filename"] == "photo.jpg"
+    assert ack.channel == "gadget"
+    other = await client.send_message_to_session(
+        "another-explicit-session",
+        "direct",
+    )
+    assert other.session_id == "another-explicit-session"
+    assert other.channel == "gadget"
+    other_payload = json.loads(fake_session.request_args[1][2])
+    assert other_payload["session_id"] == "another-explicit-session"
     with pytest.raises(MuseValidationError):
         await client.send_message("wrong", session_id="another-session")
 
@@ -892,6 +928,250 @@ async def test_events_reconnect_uses_2_4_8_backoff(tmp_path: Path) -> None:
         await iterator.aclose()
     assert received == ["message.assistant", "message.assistant"]
     assert delays[:2] == [2.0, 4.0]
+    health = client.health()
+    assert health["muse_last_failure_stage"] == "subscribe"
+    assert health["muse_last_failure_status"] is None
+    assert health["muse_next_retry_s"] == 4.0
+
+
+@pytest.mark.asyncio
+async def test_account_wake_vm_uses_official_endpoint_and_headers(
+    tmp_path: Path,
+) -> None:
+    write_credentials(tmp_path)
+    calls: List[Dict[str, Any]] = []
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "45"}),
+        httpx.Response(200, json={"status": "wake_requested"}),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "authorization": request.headers.get("authorization"),
+                "api_version": request.headers.get("x-api-version"),
+                "body": json.loads(request.content),
+            }
+        )
+        return responses.pop(0)
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    account = MuseAccount(
+        tmp_path,
+        client=http_client,
+        credentials=load_credentials(tmp_path),
+        clock=lambda: 1000.0,
+    )
+    limited = await account.wake_vm("vm-example")
+    accepted = await account.wake_vm("vm-example")
+    assert limited.status == 429
+    assert limited.retry_after_s == 45.0
+    assert accepted.status == 200
+    assert calls == [
+        {
+            "method": "POST",
+            "path": "/vm/wake",
+            "authorization": "Bearer access-old",
+            "api_version": "1.0.0",
+            "body": {"vm_id": "vm-example"},
+        },
+        {
+            "method": "POST",
+            "path": "/vm/wake",
+            "authorization": "Bearer access-old",
+            "api_version": "1.0.0",
+            "body": {"vm_id": "vm-example"},
+        },
+    ]
+    await http_client.aclose()
+
+
+class _UnreachableSession:
+    def __init__(self, outcome: str = "unreachable") -> None:
+        self.outcome = outcome
+
+    async def run(self, stop: asyncio.Event) -> str:
+        return self.outcome
+
+    async def wait_transport_ready(self, timeout: float = 20.0) -> None:
+        await asyncio.Event().wait()
+
+
+class _WakeTestBackend(MuseBackend):
+    name = "gadget"
+    app_id = "musegadget"
+    supports_wake = True
+    device_id = "gadget-abcdef"
+    preferred_vm_id = None
+
+    def __init__(self, *, vm_state: str = "suspended") -> None:
+        self.vm_state = vm_state
+        self.wake_calls: List[str] = []
+        self.wake_called = asyncio.Event()
+
+    async def list_vms(self) -> List[MuseVM]:
+        return [
+            MuseVM(
+                "11111111-2222-4333-8444-555555555555",
+                "sample",
+                "wss://sample.invalid",
+                "vm-secret-token",
+                True,
+                state=self.vm_state,
+            )
+        ]
+
+    async def create_session(self, vm: MuseVM) -> _UnreachableSession:
+        return _UnreachableSession()
+
+    async def wake_vm(self, vm: MuseVM) -> MuseWakeResult:
+        self.wake_calls.append(vm.vm_id)
+        self.wake_called.set()
+        return MuseWakeResult(status=200)
+
+    def transport_host(self) -> str:
+        return "hatch.metaaivm.com"
+
+
+async def _wait_wake_tasks(client: MuseClient) -> None:
+    for _ in range(50):
+        tasks = list(client._wake_tasks)
+        if not tasks:
+            return
+        await asyncio.gather(*tasks, return_exceptions=True)
+    raise AssertionError("wake task did not finish")
+
+
+@pytest.mark.asyncio
+async def test_gadget_unreachable_wakes_once_and_logs_structured_fields(
+    tmp_path: Path,
+) -> None:
+    backend = _WakeTestBackend()
+    now = [0.0]
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: now[0],
+        wake_jitter=lambda: 0.0,
+    )
+    vm_id = "11111111-2222-4333-8444-555555555555"
+    with _capture_logs() as logs:
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+        await asyncio.wait_for(backend.wake_called.wait(), 1.0)
+        await _wait_wake_tasks(client)
+        assert backend.wake_calls == [vm_id]
+
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+        await asyncio.sleep(0)
+        assert backend.wake_calls == [vm_id]
+
+        now[0] = 31.0
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+        await _wait_wake_tasks(client)
+        assert backend.wake_calls == [vm_id, vm_id]
+
+    text = "\n".join(logs)
+    assert "Muse transport startup failed" in text
+    assert "backend=gadget, phase=websocket_upgrade" in text
+    assert "host=hatch.metaaivm.com, path=/v1/noise" in text
+    assert "status=unknown, outcome=unreachable" in text
+    assert "elapsed_ms=" in text
+    assert "discovery_age_ms=" in text
+    assert "vm_state=suspended" in text
+    assert "id_prefix=11111111..." in text
+    assert "wake=scheduled" in text
+    assert "Muse VM wake requested" in text
+    assert vm_id not in text
+    assert "vm-secret-token" not in text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_gadget_auth_failure_does_not_wake_vm(
+    tmp_path: Path,
+) -> None:
+    backend = _WakeTestBackend()
+
+    async def auth_rejected(vm: MuseVM) -> _UnreachableSession:
+        return _UnreachableSession("auth_rejected")
+
+    backend.create_session = auth_rejected  # type: ignore[method-assign]
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: 0.0,
+        wake_jitter=lambda: 0.0,
+    )
+    with _capture_logs() as logs:
+        with pytest.raises(ConnectionError):
+            await client._connect_once()
+    assert backend.wake_calls == []
+    text = "\n".join(logs)
+    assert "outcome=auth_rejected" in text
+    assert "wake=not_eligible" in text
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_vm_discovery_is_refreshed_for_every_reconnect(
+    tmp_path: Path,
+) -> None:
+    created: List[str] = []
+    sleeps: List[float] = []
+
+    class RefreshingBackend(MuseBackend):
+        name = "gadget"
+
+        def __init__(self) -> None:
+            self.list_calls = 0
+
+        async def list_vms(self) -> List[MuseVM]:
+            self.list_calls += 1
+            return [
+                MuseVM(
+                    f"vm-sample-{self.list_calls}",
+                    "sample",
+                    "wss://sample.invalid",
+                    "vm-secret-token",
+                    True,
+                )
+            ]
+
+        async def create_session(self, vm: MuseVM) -> _UnreachableSession:
+            created.append(vm.vm_id)
+            return _UnreachableSession()
+
+    backend = RefreshingBackend()
+    client = MuseClient(
+        credentials_dir=tmp_path,
+        session_id="session-fixed",
+        backend=backend,
+        clock=lambda: 0.0,
+    )
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= 2:
+            client.stop()
+
+    client._sleep = record_sleep
+    iterator = client.events()
+    try:
+        async for _ in iterator:
+            pass
+    finally:
+        await iterator.aclose()
+    assert backend.list_calls == 2
+    assert created == ["vm-sample-1", "vm-sample-2"]
+    assert sleeps[:2] == [2.0, 4.0]
+    await client.close()
 
 
 def test_pinned_official_noise_provider_handshake() -> None:

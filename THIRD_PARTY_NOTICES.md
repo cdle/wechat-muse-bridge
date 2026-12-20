@@ -37,13 +37,14 @@ LICENSE; it was used only as behavioral reference.
   Source: <https://github.com/gfydfhcf/wechat-ilink-muse-bridge>.
   Reference for media, quoted-message, deduplication, and safety behavior.
 - **Echiiiro453/muse-gateway**, reviewed at commit
-  `e4317c61deb98d1d29ef6d2dc33d363a6363ecdf` (media-tunnel work previously
-  referenced commit `0a7d7a8cddcaa8e567b90c653240c2bc7ba035b0`), **MIT**.
+  `9b98911b160520cf05af7d39e3769ecd0a8cc71e` (previously reviewed at
+  `e4317c61deb98d1d29ef6d2dc33d363a6363ecdf` and `0a7d7a8cddcaa8e567b90c653240c2bc7ba035b0`), **MIT**.
   Source: <https://github.com/Echiiiro453/muse-gateway>.
   Reference for browser cookies, `/api/session` refresh, `/api/hatch/token`
   and notary order, `hatch-web` Noise, cookie rotation, and fetching VM media
-  through Noise at the normalized `/media/...` path. This project reimplements
-  the behavior and does not copy source code.
+  through Noise at the normalized `/media/...` path, plus `vm_state` handling
+  and best-effort `/api/hatch/vm/wake` after tunnel failures. This project
+  reimplements the behavior and does not copy source code.
 - **react-wechat-emoji@1.0.8**
   (`hexh250786313/react-wechat-emoji`, npm `gitHead`
   `6a0455448f51185d9c3b463c452bdaec10bea3b4`), **MIT**.

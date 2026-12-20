@@ -207,13 +207,42 @@ async def test_dual_send_prefers_gadget_then_falls_back_once_when_disconnected()
     assert fallback.sent[0][1] == (image,)
     assert fallback.sent[0][2] == "session-fixed"
     assert any(
-        "Muse chat send fallback result" in message
+        "Muse chat send result" in message
         and "channel=web" in message
         and "result=ok" in message
+        and "purpose=chat" in message
         for message in logs
     )
+    assert any(
+        "Muse dual chat channel switched" in message
+        and "from=gadget, to=web" in message
+        and "purpose=chat" in message
+        for message in logs
+    )
+    assert dual.active_channel == "web"
     assert all("fallback inbound" not in message for message in logs)
     assert dual.connected is True
+    await dual.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_explicit_target_session_uses_fallback_and_reports_actual_channel() -> None:
+    primary = FakeEndpoint("gadget", connected=True)
+    fallback = FakeEndpoint("web", connected=True)
+    dual = DualMuseClient(primary, fallback)
+    target = "33333333-3333-4333-8333-333333333333"
+
+    primary.fail_next_send(MuseSendRejected(502))
+    ack = await dual.send_message_to_session(
+        target,
+        "direct MCP message",
+    )
+
+    assert ack.session_id == target
+    assert ack.channel == "web"
+    assert primary.sent[0][2] == target
+    assert fallback.sent[0][2] == target
+    assert len(fallback.sent) == 1
     await dual.close()
 
 
@@ -239,41 +268,66 @@ async def test_dual_auth_failure_switches_to_web_for_chat() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dual_channel_hysteresis_avoids_flapping_and_switches_back() -> None:
+async def test_dual_channel_fails_over_immediately_and_recovers_with_hysteresis() -> None:
     primary = FakeEndpoint("gadget", connected=True)
     fallback = FakeEndpoint("web", connected=True)
     dual = DualMuseClient(primary, fallback)
-    assert DEFAULT_GADGET_FAILURE_GRACE_S == 5.0
-    assert DEFAULT_GADGET_RECOVERY_STABLE_S == 3.0
+    assert DEFAULT_GADGET_FAILURE_GRACE_S == 0.0
+    assert DEFAULT_GADGET_RECOVERY_STABLE_S == 10.0
 
     dual._update_channel_state(0.0)
     assert dual.active_channel == "gadget"
 
     primary.set_connected(False)
     dual._update_channel_state(1.0)
-    dual._update_channel_state(2.0)
-    assert dual.active_channel == "gadget"
-
-    primary.set_connected(True)
-    dual._update_channel_state(2.5)
-    dual._update_channel_state(5.6)
-    assert dual.active_channel == "gadget"
-
-    primary.set_connected(False)
-    dual._update_channel_state(6.0)
-    dual._update_channel_state(10.9)
-    assert dual.active_channel == "gadget"
-    dual._update_channel_state(11.1)
     assert dual.active_channel == "web"
     assert dual.channel_reason == "gadget_unavailable"
 
     primary.set_connected(True)
-    dual._update_channel_state(12.0)
-    dual._update_channel_state(14.9)
+    dual._update_channel_state(1.1)
     assert dual.active_channel == "web"
-    dual._update_channel_state(15.1)
+    dual._update_channel_state(10.9)
+    assert dual.active_channel == "web"
+    dual._update_channel_state(11.2)
     assert dual.active_channel == "gadget"
     assert dual.channel_reason == "gadget_recovered"
+    await dual.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_does_not_flap_back_when_cookie_drops_before_gadget_is_stable() -> None:
+    primary = FakeEndpoint("gadget", connected=False)
+    fallback = FakeEndpoint("web", connected=True)
+    dual = DualMuseClient(primary, fallback)
+
+    dual._update_channel_state(0.0)
+    assert dual.active_channel == "web"
+
+    primary.set_connected(True)
+    fallback.set_connected(False)
+    dual._update_channel_state(1.0)
+    assert dual.active_channel == "web"
+    dual._update_channel_state(5.0)
+    assert dual.active_channel == "web"
+    dual._update_channel_state(11.0)
+    assert dual.active_channel == "gadget"
+    assert dual.channel_reason == "web_unavailable"
+    await dual.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_keeps_primary_while_gadget_is_still_starting() -> None:
+    primary = FakeEndpoint("gadget", connected=False)
+    primary.status = "starting"
+    fallback = FakeEndpoint("web", connected=True)
+    dual = DualMuseClient(primary, fallback)
+
+    dual._update_channel_state(1.0)
+    assert dual.active_channel == "gadget"
+    primary.status = "disconnected"
+    dual._update_channel_state(1.1)
+    assert dual.active_channel == "web"
+    assert dual.channel_reason == "gadget_unavailable"
     await dual.close()
 
 
@@ -333,14 +387,14 @@ async def test_dual_both_channels_down_keeps_one_queue_item_until_recovery(
     fallback = FakeEndpoint("web", connected=False)
     dual = DualMuseClient(primary, fallback, state_poll_s=0.01)
     inbox = DurableInbox(settings.queue_dir)
-    inbox.enqueue(
-        {
-            "message_id": "wechat-queued-once",
-            "from_user_id": "owner",
-            "item_list": [{"type": 1, "text_item": {"text": "queued once"}}],
-        },
-        "owner",
-    )
+    queued_message = {
+        "message_id": "wechat-queued-once",
+        "from_user_id": "owner",
+        "item_list": [{"type": 1, "text_item": {"text": "queued once"}}],
+    }
+    assert inbox.enqueue(queued_message, "owner") == (True, "wechat-queued-once")
+    assert inbox.enqueue(queued_message, "owner") == (False, "wechat-queued-once")
+    assert inbox.counts()["pending"] == 1
 
     class Converter:
         async def convert(self, *args: Any, **kwargs: Any) -> ConvertedMessage:
@@ -466,29 +520,98 @@ async def test_dual_web_subscription_replies_and_switch_back_dedupe_by_reply_id(
 
 
 @pytest.mark.asyncio
-async def test_dual_standby_event_is_delivered_during_transient_gadget_loss() -> None:
+async def test_dual_switches_without_inbound_and_uses_web_subscription() -> None:
     primary = FakeEndpoint("gadget", connected=True)
-    fallback = FakeEndpoint("web", connected=True)
+    fallback = FakeEndpoint("web", connected=False)
     event = {
-        "event": "message.assistant",
+        "event": "agent.status",
         "seq": 12,
         "payload": {
-            "message_id": "assistant-during-reset",
+            "message_id": "status-during-failover",
             "session_id": "session-fixed",
-            "role": "assistant",
-            "display_text": "received during reset",
+            "status": "working",
         },
         "raw": {},
     }
-    dual = DualMuseClient(primary, fallback, state_poll_s=0.005)
+    dual = DualMuseClient(
+        primary,
+        fallback,
+        gadget_recovery_stable_s=0.02,
+        state_poll_s=0.005,
+    )
     iterator = dual.events()
+    pending = asyncio.create_task(iterator.__anext__())
+    next_pending: Optional[asyncio.Task[Any]] = None
     try:
         primary.set_connected(False)
+        for _ in range(100):
+            if dual.active_channel == "web":
+                break
+            await asyncio.sleep(0.005)
+        assert dual.active_channel == "web"
+        assert dual.channel_reason == "gadget_unavailable"
+        assert fallback.connected is False
+
+        fallback.set_connected(True)
         fallback.push_event(event)
-        received = await asyncio.wait_for(iterator.__anext__(), timeout=1.0)
+        received = await asyncio.wait_for(pending, timeout=1.0)
         assert received == event
-        assert dual.active_channel == "gadget"
+        assert dual.active_channel == "web"
+
+        next_pending = asyncio.create_task(iterator.__anext__())
         primary.set_connected(True)
+        for _ in range(100):
+            if dual.active_channel == "gadget":
+                break
+            await asyncio.sleep(0.005)
+        assert dual.active_channel == "gadget"
+        assert dual.channel_reason == "gadget_recovered"
+    finally:
+        wait_tasks = [
+            task
+            for task in (pending, next_pending)
+            if task is not None and not task.done()
+        ]
+        for task in wait_tasks:
+            task.cancel()
+        if wait_tasks:
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+        await iterator.aclose()
+        await dual.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_full_standby_buffer_applies_backpressure_without_dropping(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "wechat_muse_bridge.dual_client.EVENT_BUFFER_ITEMS",
+        1,
+    )
+    primary = FakeEndpoint("gadget", connected=True)
+    fallback = FakeEndpoint("web", connected=True)
+    dual = DualMuseClient(primary, fallback, state_poll_s=0.005)
+    events = [
+        {
+            "event": "message.assistant",
+            "seq": index,
+            "payload": {
+                "message_id": f"active-{index}",
+                "session_id": "session-fixed",
+            },
+            "raw": {},
+        }
+        for index in range(1, 4)
+    ]
+    for event in events:
+        primary.push_event(event)
+    iterator = dual.events()
+    try:
+        first = await asyncio.wait_for(iterator.__anext__(), timeout=1.0)
+        await asyncio.sleep(0.05)
+        second = await asyncio.wait_for(iterator.__anext__(), timeout=1.0)
+        third = await asyncio.wait_for(iterator.__anext__(), timeout=1.0)
+        assert [first, second, third] == events
     finally:
         await iterator.aclose()
         await dual.close()
@@ -594,10 +717,15 @@ async def test_dual_chat_fallback_config_keeps_legacy_off_mode_and_single_gadget
     }
     enabled_settings = Settings.from_env({**base, "DEVICE_TOOLS": "on"})
     assert enabled_settings.dual_chat_fallback is True
+    assert enabled_settings.dual_gadget_failure_grace_s == 0.0
+    assert enabled_settings.dual_gadget_recovery_stable_s == 10.0
     enabled = make_muse_client(enabled_settings)
     assert isinstance(enabled, DualMuseClient)
     assert isinstance(enabled._primary._backend, GadgetMuseBackend)
     assert isinstance(enabled._fallback._backend, WebMuseBackend)
+    assert enabled._primary.purpose == "chat"
+    assert enabled._fallback.purpose == "chat"
+    assert enabled._fallback._backend.purpose == "chat"
     assert isinstance(enabled._primary._backend._device_tools, DeviceToolExecutor)
     assert not hasattr(enabled._fallback._backend, "_device_tools")
     health = enabled.health()
@@ -612,6 +740,7 @@ async def test_dual_chat_fallback_config_keeps_legacy_off_mode_and_single_gadget
     disabled = make_muse_client(disabled_settings)
     assert not isinstance(disabled, DualMuseClient)
     assert isinstance(disabled._media_fallback, WebMediaFallback)
+    assert disabled._media_fallback._backend.purpose == "media"
     await disabled.close()
 
     gadget = make_muse_client(
@@ -642,6 +771,10 @@ async def test_dual_chat_fallback_config_keeps_legacy_off_mode_and_single_gadget
 
     with pytest.raises(ValueError, match="DUAL_CHAT_FALLBACK"):
         Settings.from_env({**base, "DUAL_CHAT_FALLBACK": "sometimes"})
+    with pytest.raises(ValueError, match="grace intervals"):
+        Settings.from_env(
+            {**base, "DUAL_GADGET_RECOVERY_STABLE_S": "3601"}
+        )
 
 
 @pytest.mark.asyncio

@@ -9,11 +9,14 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import tempfile
 import time
 import uuid
 from dataclasses import dataclass, replace
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import (
     Any,
@@ -25,6 +28,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
 )
 from urllib.parse import unquote, urlsplit
@@ -51,6 +55,7 @@ ALLOWED_API_URLS = frozenset({DEFAULT_API_URL, "https://hatch-api.meta.ai"})
 ALLOWED_NOISE_HOSTS = frozenset({DEFAULT_NOISE_HOST})
 MUSE_SESSION_PATH = "/chat/stream"
 MUSE_SUBSCRIBE_PATH = "/chat/subscribe"
+MUSE_NOISE_PATH = "/v1/noise"
 IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
@@ -66,6 +71,11 @@ TUNNEL_MEDIA_TIMEOUT_S = 60.0
 TUNNEL_MEDIA_STREAM_BUFFER_BYTES = 1024 * 1024
 TUNNEL_MEDIA_QUERY_MAX_BYTES = 8192
 TUNNEL_MEDIA_TARGET_MAX_CHARS = 16 * 1024
+WAKE_TIMEOUT_S = 10.0
+WAKE_INTERVAL_S = 30.0
+WAKE_REFUSED_INTERVAL_S = 600.0
+WAKE_LIMITED_MAX_S = 3600.0
+WAKE_RETRY_AFTER_MAX_S = 24 * 3600.0
 
 MAC_RE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
 NODE_ID_RE = re.compile(r"[a-z]{1,32}-[0-9a-f]{6}")
@@ -132,6 +142,53 @@ class MuseTunnelMediaError(MuseError):
         self.fallback_error = fallback_error
 
 
+class MuseTransportFailure(ConnectionError):
+    """A transport startup failure with non-secret diagnostic fields."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        backend: str,
+        phase: str,
+        host: str,
+        path: str,
+        status: Optional[int] = None,
+        outcome: Optional[str] = None,
+        error: Optional[str] = None,
+        wake_eligible: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.backend = backend
+        self.phase = phase
+        self.host = host
+        self.path = path
+        self.status = status
+        self.outcome = outcome
+        self.error = error
+        self.wake_eligible = wake_eligible
+
+
+class MuseSessionEnded(ConnectionError):
+    def __init__(self, outcome: Any) -> None:
+        value = getattr(outcome, "value", outcome)
+        self.outcome = str(value)
+        super().__init__(f"Muse session ended ({self.outcome})")
+
+
+@dataclass(frozen=True)
+class MuseWakeResult:
+    status: Optional[int]
+    retry_after_s: Optional[float] = None
+
+
+@dataclass
+class _WakeHold:
+    until: float = float("-inf")
+    backoff_s: float = 0.0
+    refusal_logged: bool = False
+
+
 @dataclass(frozen=True)
 class MuseImage:
     data: bytes
@@ -144,6 +201,7 @@ class MuseAck:
     message_id: str
     session_id: str
     raw: Mapping[str, Any]
+    channel: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -192,6 +250,51 @@ class MuseVM:
     ws_url: str
     auth_token: str
     is_default: bool
+    state: str = ""
+
+
+def safe_vm_state(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    state = value.strip().lower()
+    if 0 < len(state) <= 32 and all(
+        character.isascii()
+        and (character.isalnum() or character in {"_", "-"})
+        for character in state
+    ):
+        return state
+    return ""
+
+
+def retry_after_seconds(
+    value: Any,
+    *,
+    now: Optional[float] = None,
+) -> Optional[float]:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.isascii() and raw.isdigit():
+        digits = raw.lstrip("0") or "0"
+        if len(digits) > 6:
+            return WAKE_RETRY_AFTER_MAX_S
+        return min(float(int(digits)), WAKE_RETRY_AFTER_MAX_S)
+    try:
+        parsed = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    base = time.time() if now is None else now
+    try:
+        wait = parsed.timestamp() - base
+    except (OverflowError, OSError, ValueError):
+        return None
+    return min(max(0.0, wait), WAKE_RETRY_AFTER_MAX_S)
 
 
 def _require_dict(value: Any, label: str) -> Dict[str, Any]:
@@ -434,6 +537,38 @@ class MuseAccount:
             raise MuseProtocolError(f"Muse {path} returned a non-object response")
         return decoded
 
+    async def wake_vm(self, vm_id: str) -> MuseWakeResult:
+        current = self._credentials
+        url = current.api_url.rstrip("/") + "/vm/wake"
+        body = json.dumps(
+            {"vm_id": vm_id},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            response = await self._client.request(
+                "POST",
+                url,
+                headers={
+                    "Authorization": f"Bearer {current.access_token}",
+                    "Content-Type": "application/json",
+                    "X-API-Version": "1.0.0",
+                    "User-Agent": self._user_agent,
+                },
+                content=body,
+                timeout=WAKE_TIMEOUT_S,
+                follow_redirects=False,
+            )
+        except (httpx.TimeoutException, httpx.TransportError):
+            return MuseWakeResult(status=None)
+        return MuseWakeResult(
+            status=response.status_code,
+            retry_after_s=retry_after_seconds(
+                response.headers.get("Retry-After"),
+                now=self._clock(),
+            ),
+        )
+
     async def refresh(
         self,
         *,
@@ -552,6 +687,7 @@ class MuseAccount:
             ):
                 continue
             name = raw_entry.get("vm_name")
+            state = safe_vm_state(raw_entry.get("vm_state"))
             vms.append(
                 MuseVM(
                     vm_id=vm_id,
@@ -559,6 +695,7 @@ class MuseAccount:
                     ws_url=ws_url,
                     auth_token=auth_token,
                     is_default=raw_entry.get("default") is True,
+                    state=state,
                 )
             )
         return vms
@@ -892,6 +1029,7 @@ def build_gadget_session(
 class MuseBackend:
     name = "unknown"
     app_id = "musegadget"
+    supports_wake = False
     device_id: Optional[str] = None
     preferred_vm_id: Optional[str] = None
 
@@ -904,6 +1042,9 @@ class MuseBackend:
     async def create_session(self, vm: MuseVM) -> Any:
         raise NotImplementedError
 
+    async def wake_vm(self, vm: MuseVM) -> Optional[MuseWakeResult]:
+        return None
+
     async def wait_session_ready(self, session: Any) -> None:
         await session.wait_transport_ready(HANDSHAKE_TIMEOUT_S)
 
@@ -913,6 +1054,9 @@ class MuseBackend:
     def reset_session_credentials(self) -> None:
         return None
 
+    def transport_host(self) -> str:
+        return DEFAULT_NOISE_HOST
+
     def health(self) -> Mapping[str, Any]:
         return {}
 
@@ -920,6 +1064,7 @@ class MuseBackend:
 class GadgetMuseBackend(MuseBackend):
     name = "gadget"
     app_id = "musegadget"
+    supports_wake = True
 
     def __init__(
         self,
@@ -975,6 +1120,16 @@ class GadgetMuseBackend(MuseBackend):
         account = await self._get_account()
         return self._session_factory(account.credentials, vm)
 
+    async def wake_vm(self, vm: MuseVM) -> Optional[MuseWakeResult]:
+        account = await self._get_account()
+        wake = getattr(account, "wake_vm", None)
+        if not callable(wake):
+            return None
+        result = await wake(vm.vm_id)
+        if isinstance(result, MuseWakeResult):
+            return result
+        return None
+
     async def wait_session_ready(self, session: Any) -> None:
         if self._device_tools is not None:
             wait_registered = getattr(session, "wait_registered", None)
@@ -995,6 +1150,10 @@ class GadgetMuseBackend(MuseBackend):
             "muse_backend_degraded": False,
         }
 
+    def transport_host(self) -> str:
+        current = self.credentials
+        return current.noise_host if current is not None else DEFAULT_NOISE_HOST
+
 
 class MuseClient:
     def __init__(
@@ -1009,6 +1168,8 @@ class MuseClient:
         session_factory: Optional[Callable[[MuseCredentials, MuseVM], Any]] = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        wake_jitter: Callable[[], float] = random.random,
+        purpose: str = "chat",
         reconnect_base_s: float = 2.0,
         reconnect_max_s: float = 60.0,
         healthy_session_s: float = 30.0,
@@ -1025,6 +1186,18 @@ class MuseClient:
         self._media_fallback_start_attempted = False
         self._sleep = sleep
         self._clock = clock
+        self._wake_jitter = wake_jitter
+        normalized_purpose = purpose.strip().lower() if isinstance(purpose, str) else ""
+        self.purpose = (
+            normalized_purpose
+            if 0 < len(normalized_purpose) <= 16
+            and all(
+                character.isascii()
+                and (character.isalnum() or character in {"_", "-"})
+                for character in normalized_purpose
+            )
+            else "chat"
+        )
         self._reconnect_base_s = reconnect_base_s
         self._reconnect_max_s = reconnect_max_s
         self._healthy_session_s = healthy_session_s
@@ -1037,10 +1210,16 @@ class MuseClient:
         self.status = "starting"
         self.last_error: Optional[str] = None
         self.reconnect_count = 0
+        self._next_retry_delay_s: Optional[float] = None
+        self._last_failure_stage: Optional[str] = None
+        self._last_failure_status: Optional[int] = None
         self.vm_id_current: Optional[str] = None
         self.vm_name_current: Optional[str] = None
         self.device_id_current: Optional[str] = None
         self.connected_at: Optional[float] = None
+        self._wake_next_at = float("-inf")
+        self._wake_holds: Dict[str, _WakeHold] = {}
+        self._wake_tasks: Set[asyncio.Task] = set()
 
     @staticmethod
     def _default_session(
@@ -1069,7 +1248,9 @@ class MuseClient:
             raise
         except Exception as exc:
             log.warning(
-                "Muse cookie media fallback could not start (%s); gadget primary remains active",
+                "Muse cookie media fallback could not start "
+                "(channel=web, purpose=media, error=%s); "
+                "gadget primary remains active",
                 type(exc).__name__,
             )
 
@@ -1100,12 +1281,282 @@ class MuseClient:
         self.vm_name_current = vm.name
         self._connected.set()
 
+    def _transport_host(self) -> str:
+        getter = getattr(self._backend, "transport_host", None)
+        if callable(getter):
+            try:
+                host = getter()
+            except Exception:
+                host = None
+            if isinstance(host, str) and host:
+                return host
+        return DEFAULT_NOISE_HOST
+
+    def _jittered_wake_delay(self, seconds: float) -> float:
+        jitter = min(max(float(self._wake_jitter()), 0.0), 1.0)
+        return seconds + seconds * 0.25 * jitter
+
+    def _request_vm_wake(self, vm: MuseVM, reason: str) -> bool:
+        if self._stop.is_set() or not bool(
+            getattr(self._backend, "supports_wake", False)
+        ):
+            return False
+        wake = getattr(self._backend, "wake_vm", None)
+        if not callable(wake):
+            return False
+        now = self._clock()
+        hold = self._wake_holds.setdefault(vm.vm_id, _WakeHold())
+        if now < self._wake_next_at or now < hold.until or self._wake_tasks:
+            return False
+        self._wake_next_at = now + self._jittered_wake_delay(WAKE_INTERVAL_S)
+        task = asyncio.create_task(
+            self._run_vm_wake(vm, hold, reason),
+            name=f"muse-{self.backend_name}-wake",
+        )
+        self._wake_tasks.add(task)
+        task.add_done_callback(self._wake_tasks.discard)
+        return True
+
+    async def _run_vm_wake(
+        self,
+        vm: MuseVM,
+        hold: _WakeHold,
+        reason: str,
+    ) -> None:
+        backend = self.backend_name
+        endpoint = "/vm/wake" if backend == "gadget" else "/api/hatch/vm/wake"
+        prefix = redacted_identifier(vm.vm_id, 8)
+        try:
+            result = await self._backend.wake_vm(vm)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "Muse VM wake request failed "
+                "(backend=%s, endpoint=%s, result=error, error=%s, "
+                "id_prefix=%s, purpose=%s)",
+                backend,
+                endpoint,
+                type(exc).__name__,
+                prefix,
+                self.purpose,
+            )
+            return
+        if result is None:
+            return
+        status = result.status
+        if status is None:
+            log.warning(
+                "Muse VM wake request failed "
+                "(backend=%s, endpoint=%s, result=no_response, "
+                "id_prefix=%s, purpose=%s)",
+                backend,
+                endpoint,
+                prefix,
+                self.purpose,
+            )
+            return
+        if status == 429 or (status == 503 and result.retry_after_s is not None):
+            if result.retry_after_s is not None:
+                wait = min(
+                    max(result.retry_after_s, WAKE_INTERVAL_S),
+                    WAKE_LIMITED_MAX_S,
+                )
+            else:
+                hold.backoff_s = min(
+                    (hold.backoff_s or WAKE_INTERVAL_S) * 2,
+                    WAKE_LIMITED_MAX_S,
+                )
+                wait = hold.backoff_s
+            hold.until = self._clock() + self._jittered_wake_delay(wait)
+            log.warning(
+                "Muse VM wake was rate limited "
+                "(backend=%s, endpoint=%s, status=%d, next_in_s=%d, "
+                "id_prefix=%s, purpose=%s)",
+                backend,
+                endpoint,
+                status,
+                round(wait),
+                prefix,
+                self.purpose,
+            )
+            return
+        if status in {401, 403, 404}:
+            hold.until = self._clock() + self._jittered_wake_delay(
+                WAKE_REFUSED_INTERVAL_S
+            )
+            if not hold.refusal_logged:
+                hold.refusal_logged = True
+                log.warning(
+                    "Muse VM wake was refused "
+                    "(backend=%s, endpoint=%s, status=%d, result=refused, "
+                    "next_in_s=%d, id_prefix=%s, purpose=%s)",
+                    backend,
+                    endpoint,
+                    status,
+                    round(WAKE_REFUSED_INTERVAL_S),
+                    prefix,
+                    self.purpose,
+                )
+            return
+        if 200 <= status < 300:
+            hold.backoff_s = 0.0
+            hold.refusal_logged = False
+            hold.until = float("-inf")
+            log.info(
+                "Muse VM wake requested "
+                "(backend=%s, endpoint=%s, status=%d, reason=%s, "
+                "id_prefix=%s, purpose=%s)",
+                backend,
+                endpoint,
+                status,
+                reason,
+                prefix,
+                self.purpose,
+            )
+            return
+        log.warning(
+            "Muse VM wake failed "
+            "(backend=%s, endpoint=%s, status=%d, id_prefix=%s, purpose=%s)",
+            backend,
+            endpoint,
+            status,
+            prefix,
+            self.purpose,
+        )
+
+    @staticmethod
+    def _completed_session_outcome(session_task: Optional[asyncio.Task]) -> Optional[str]:
+        if session_task is None or not session_task.done() or session_task.cancelled():
+            return None
+        try:
+            outcome = session_task.result()
+        except BaseException:
+            return None
+        value = getattr(outcome, "value", outcome)
+        return str(value) if value is not None else None
+
+    def _handle_transport_startup_failure(
+        self,
+        exc: BaseException,
+        vm: MuseVM,
+        *,
+        started_at: float,
+        discovered_at: float,
+        session_task: Optional[asyncio.Task],
+    ) -> None:
+        if self._stop.is_set():
+            return
+        session_error: Optional[BaseException] = None
+        if (
+            session_task is not None
+            and session_task.done()
+            and not session_task.cancelled()
+        ):
+            with contextlib.suppress(BaseException):
+                session_error = session_task.exception()
+        observed = (
+            session_error
+            if isinstance(session_error, MuseTransportFailure)
+            else exc
+        )
+        if isinstance(observed, MuseTransportFailure):
+            backend = observed.backend
+            phase = observed.phase
+            host = observed.host
+            path = observed.path
+            status = observed.status
+            outcome = observed.outcome
+            error = observed.error or type(observed).__name__
+            wake_eligible = observed.wake_eligible
+        else:
+            backend = self.backend_name
+            host = self._transport_host()
+            path = MUSE_NOISE_PATH
+            status = None
+            session_error_name: Optional[str] = None
+            outcome = (
+                observed.outcome
+                if isinstance(observed, MuseSessionEnded)
+                else self._completed_session_outcome(session_task)
+            )
+            if outcome is None and session_error is not None:
+                session_error_name = type(session_error).__name__
+            if outcome == "stopped":
+                return
+            if outcome == "unreachable":
+                phase = "websocket_upgrade"
+                error = "Outcome.UNREACHABLE"
+                wake_eligible = True
+            elif outcome is not None:
+                phase = "session_startup"
+                error = "MuseSessionEnded"
+                wake_eligible = False
+            elif session_error_name is not None:
+                phase = "session_startup"
+                error = session_error_name
+                wake_eligible = False
+            else:
+                phase = "transport_ready"
+                error = type(exc).__name__
+                wake_eligible = False
+        elapsed_ms = max(0, round((self._clock() - started_at) * 1000))
+        discovery_age_ms = max(0, round((self._clock() - discovered_at) * 1000))
+        wake_scheduled = False
+        if wake_eligible:
+            reason = (
+                f"upgrade_{status}"
+                if status is not None
+                else "tunnel_unreachable"
+            )
+            wake_scheduled = self._request_vm_wake(vm, reason)
+        if not wake_eligible:
+            wake_state = "not_eligible"
+        elif wake_scheduled:
+            wake_state = "scheduled"
+        else:
+            wake_state = "suppressed"
+        log.warning(
+            "Muse transport startup failed "
+            "(backend=%s, phase=%s, host=%s, path=%s, status=%s, outcome=%s, "
+            "error=%s, elapsed_ms=%d, discovery_age_ms=%d, vm_state=%s, "
+            "id_prefix=%s, wake=%s, channel=%s, purpose=%s)",
+            backend,
+            phase,
+            host,
+            path,
+            str(status) if status is not None else "unknown",
+            outcome or "none",
+            error,
+            elapsed_ms,
+            discovery_age_ms,
+            vm.state or "unknown",
+            redacted_identifier(vm.vm_id, 8),
+            wake_state,
+            backend,
+            self.purpose,
+        )
+        self._last_failure_stage = (
+            phase
+            if isinstance(phase, str)
+            and 0 < len(phase) <= 40
+            and all(
+                character.isascii()
+                and (character.isalnum() or character == "_")
+                for character in phase
+            )
+            else "unknown"
+        )
+        self._last_failure_status = status
+
     async def _connect_once(
         self,
     ) -> Tuple[Any, MuseVM, asyncio.Event, Any, asyncio.Task]:
+        started_at = self._clock()
         await self._ensure_media_fallback_started()
         await self._backend.start()
         vms = await self._backend.list_vms()
+        discovered_at = self._clock()
         vm = select_vm(
             vms,
             forced_vm_id=self.vm_id,
@@ -1113,17 +1564,22 @@ class MuseClient:
         )
         if self._backend.name == "web":
             log.info(
-                "Muse web selected VM (candidates=%d, id_prefix=%s)",
+                "Muse web selected VM "
+                "(candidates=%d, id_prefix=%s, state=%s, channel=web, purpose=%s)",
                 len(vms),
                 redacted_identifier(vm.vm_id, 8),
+                vm.state or "unknown",
+                self.purpose,
             )
+            if vm.state and vm.state not in {"running", "disabled"}:
+                self._request_vm_wake(vm, f"vm_state_{vm.state}")
         session = await self._backend.create_session(vm)
         local_stop = asyncio.Event()
         session_task = asyncio.create_task(session.run(local_stop))
 
         async def wait_session() -> None:
             outcome = await asyncio.shield(session_task)
-            raise ConnectionError(f"Muse session ended ({getattr(outcome, 'value', outcome)})")
+            raise MuseSessionEnded(outcome)
 
         waiter = asyncio.create_task(wait_session())
         try:
@@ -1137,13 +1593,27 @@ class MuseClient:
             )
             for pending_task in pending:
                 pending_task.cancel()
+            transport_error: Optional[BaseException] = None
             if transport_waiter in done:
-                transport_waiter.result()
+                try:
+                    transport_waiter.result()
+                except BaseException as exc:
+                    transport_error = exc
             if waiter in done:
                 waiter.result()
-            if transport_waiter not in done or waiter.done():
+            if transport_error is not None:
+                raise transport_error
+            if transport_waiter not in done:
                 raise ConnectionError("Muse transport did not become ready")
-        except BaseException:
+        except BaseException as exc:
+            if not isinstance(exc, (asyncio.CancelledError, GeneratorExit)):
+                self._handle_transport_startup_failure(
+                    exc,
+                    vm,
+                    started_at=started_at,
+                    discovered_at=discovered_at,
+                    session_task=session_task,
+                )
             self._backend.reset_session_credentials()
             local_stop.set()
             if not session_task.done():
@@ -1166,6 +1636,7 @@ class MuseClient:
         failures = 0
         while not self._stop.is_set():
             session: Any = None
+            vm: Optional[MuseVM] = None
             local_stop: Optional[asyncio.Event] = None
             session_task: Optional[asyncio.Task] = None
             connected_at: Optional[float] = None
@@ -1189,6 +1660,9 @@ class MuseClient:
                         raise MuseHttpError(stream.status, MUSE_SUBSCRIBE_PATH)
                     connected_at = self._clock()
                     self._set_connected(vm)
+                    self._next_retry_delay_s = None
+                    self._last_failure_stage = None
+                    self._last_failure_status = None
                     decoder = NdjsonEventDecoder()
                     async for chunk in stream:
                         if self._stop.is_set():
@@ -1216,10 +1690,61 @@ class MuseClient:
             except Exception as exc:
                 self._set_disconnected("disconnected", type(exc).__name__)
                 if not self._stop.is_set():
-                    log.warning(
-                        "Muse connection ended (%s); reconnecting",
-                        type(exc).__name__,
+                    raw_status = getattr(exc, "status", None)
+                    self._last_failure_stage = (
+                        "subscribe" if connected_at is not None else "connect"
                     )
+                    self._last_failure_status = (
+                        raw_status
+                        if isinstance(raw_status, int)
+                        and not isinstance(raw_status, bool)
+                        else None
+                    )
+                    error_status = (
+                        str(raw_status)
+                        if isinstance(raw_status, int)
+                        and not isinstance(raw_status, bool)
+                        else "unknown"
+                    )
+                    error_path = getattr(exc, "path", None) or getattr(
+                        exc,
+                        "endpoint",
+                        None,
+                    )
+                    safe_error_path = (
+                        str(error_path)
+                        if isinstance(error_path, str) and error_path
+                        else "none"
+                    )
+                    if connected_at is not None and vm is not None:
+                        log.warning(
+                            "Muse subscription ended "
+                            "(backend=%s, host=%s, path=%s, error=%s, status=%s, "
+                            "session_outcome=%s, session_age_ms=%d, id_prefix=%s, "
+                            "channel=%s, purpose=%s); reconnecting",
+                            self.backend_name,
+                            self._transport_host(),
+                            MUSE_SUBSCRIBE_PATH,
+                            type(exc).__name__,
+                            error_status,
+                            self._completed_session_outcome(session_task)
+                            or "unknown",
+                            max(0, round((self._clock() - connected_at) * 1000)),
+                            redacted_identifier(vm.vm_id, 8),
+                            self.backend_name,
+                            self.purpose,
+                        )
+                    else:
+                        log.warning(
+                            "Muse connection ended "
+                            "(error=%s, status=%s, path=%s, channel=%s, "
+                            "purpose=%s); reconnecting",
+                            type(exc).__name__,
+                            error_status,
+                            safe_error_path,
+                            self.backend_name,
+                            self.purpose,
+                        )
             finally:
                 if not self._stop.is_set():
                     self._set_disconnected("disconnected")
@@ -1245,6 +1770,7 @@ class MuseClient:
                 self._reconnect_base_s * (2 ** min(failures, 5)),
                 self._reconnect_max_s,
             )
+            self._next_retry_delay_s = delay
             failures += 1
             self.reconnect_count += 1
             log.info("Muse reconnect in %.0f seconds", delay)
@@ -1260,6 +1786,24 @@ class MuseClient:
         chosen_session = session_id or self.session_id
         if chosen_session != self.session_id:
             raise MuseValidationError("session_id is fixed by MUSE_SESSION_ID")
+        return await self.send_message_to_session(
+            chosen_session,
+            text,
+            images,
+        )
+
+    async def send_message_to_session(
+        self,
+        session_id: str,
+        text: str,
+        images: Sequence[MuseImage] = (),
+    ) -> MuseAck:
+        if (
+            not isinstance(session_id, str)
+            or not session_id.strip()
+            or session_id != session_id.strip()
+        ):
+            raise MuseValidationError("session_id must not be empty or padded")
         session = self._session
         credentials = self._credentials
         if not self._connected.is_set() or session is None:
@@ -1271,7 +1815,7 @@ class MuseClient:
             body = build_chat_body(
                 text=text,
                 images=images,
-                session_id=chosen_session,
+                session_id=session_id,
                 device_id=device_id,
             )
         except MuseValidationError:
@@ -1309,8 +1853,9 @@ class MuseClient:
             raise MuseSendUncertain("Muse acknowledgement omitted message_id")
         return MuseAck(
             message_id=message_id,
-            session_id=chosen_session,
+            session_id=session_id,
             raw=source,
+            channel=self.backend_name,
         )
 
     def owns_tunnel_media_url(self, url: str) -> bool:
@@ -1406,6 +1951,12 @@ class MuseClient:
 
     async def close(self) -> None:
         self.stop()
+        wake_tasks = list(self._wake_tasks)
+        for task in wake_tasks:
+            if not task.done():
+                task.cancel()
+        if wake_tasks:
+            await asyncio.gather(*wake_tasks, return_exceptions=True)
         try:
             await self._backend.close()
         finally:
@@ -1432,6 +1983,10 @@ class MuseClient:
         details.setdefault("muse_backend", self.backend_name)
         details.setdefault("muse_backend_degraded", False)
         details.setdefault("muse_auth_state", "unknown")
+        details["muse_status"] = self.status
+        details["muse_last_failure_stage"] = self._last_failure_stage
+        details["muse_last_failure_status"] = self._last_failure_status
+        details["muse_next_retry_s"] = self._next_retry_delay_s
         fallback = self._media_fallback
         if fallback is not None:
             details["muse_media_fallback"] = str(

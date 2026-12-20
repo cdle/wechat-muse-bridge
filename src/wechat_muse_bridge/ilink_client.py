@@ -58,6 +58,7 @@ MAX_DOWNLOAD_HOST_SUFFIXES = (
 SAFE_REDIRECT_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?")
 SAFE_FILENAME_STRIP = re.compile(r"[\x00-\x1f\x7f/\\]")
 SAFE_FILENAME_SPACE = re.compile(r"\s+")
+FALLBACK_MESSAGE_ID_WINDOW_S = 60.0
 
 
 class IlinkError(RuntimeError):
@@ -345,6 +346,28 @@ def _safe_error_code(response_data: Mapping[str, Any]) -> Optional[int]:
     return None
 
 
+def _message_timestamp_seconds(message: Mapping[str, Any]) -> Optional[float]:
+    for key in ("create_time", "createTime", "timestamp", "msg_time", "send_time"):
+        raw = message.get(key)
+        if isinstance(raw, bool) or raw is None:
+            continue
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                value = float(raw.strip())
+            except ValueError:
+                continue
+        else:
+            continue
+        if not math.isfinite(value) or value <= 0:
+            continue
+        if value > 100_000_000_000:
+            value /= 1000.0
+        return value
+    return None
+
+
 def _message_id(message: Mapping[str, Any]) -> str:
     value = message.get("message_id")
     if value is not None and str(value).strip():
@@ -356,7 +379,37 @@ def _message_id(message: Mapping[str, Any]) -> str:
             item_id = item_map.get("msg_id")
             if item_id is not None and str(item_id).strip():
                 return str(item_id).strip()
-    return ""
+    sender = message.get("from_user_id")
+    if not isinstance(sender, str) or not sender:
+        return ""
+    items = message.get("item_list")
+    if not isinstance(items, list) or not items:
+        return ""
+    timestamp = _message_timestamp_seconds(message)
+    if timestamp is None:
+        timestamp = time.time()
+    window = int(timestamp // FALLBACK_MESSAGE_ID_WINDOW_S)
+    content = {
+        "message_type": message.get("message_type"),
+        "item_list": items,
+    }
+    try:
+        canonical = json.dumps(
+            content,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    digest = hashlib.sha256()
+    digest.update(sender.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(str(window).encode("ascii"))
+    digest.update(b"\x00")
+    digest.update(canonical.encode("utf-8"))
+    return "fallback-" + digest.hexdigest()[:32]
 
 
 def sanitize_filename(raw_name: str, fallback: str = "file.bin") -> str:
@@ -1580,6 +1633,13 @@ class IlinkPoller:
     def rollback_uncommitted_cursor(self) -> None:
         self.cursor = self._persisted_cursor
 
+    def has_capacity_for_fetch(self, fetch: PollFetch) -> bool:
+        # A raw-message upper bound is deliberately conservative: ignored,
+        # duplicate, or non-owner items may pause the pipeline briefly, but a
+        # batch that fits here can never hit the durable queue cap halfway
+        # through processing after a newer cursor poll has already started.
+        return self.inbox.capacity_remaining() >= len(fetch.raw_messages)
+
     async def fetch_once(self) -> PollFetch:
         if self._fetch_inflight:
             raise IlinkError("concurrent getupdates request is not allowed")
@@ -1660,6 +1720,9 @@ class IlinkPoller:
                 result.dropped_duplicate += 1
                 continue
             batch_seen.add(message_id)
+            if str(message.get("message_id") or "").strip() != message_id:
+                message = dict(message)
+                message["message_id"] = message_id
             added, persisted_id = self.inbox.enqueue(message, sender)
             queued_ids.append(persisted_id)
             context_token = message.get("context_token")

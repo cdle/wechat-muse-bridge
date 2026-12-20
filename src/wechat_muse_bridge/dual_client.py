@@ -7,7 +7,7 @@ import contextlib
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Deque, Dict, Mapping, Optional, Sequence
 
@@ -28,9 +28,9 @@ log = logging.getLogger(__name__)
 
 GADGET_CHANNEL = "gadget"
 WEB_CHANNEL = "web"
-DEFAULT_GADGET_FAILURE_GRACE_S = 5.0
+DEFAULT_GADGET_FAILURE_GRACE_S = 0.0
 DEFAULT_GADGET_AUTH_GRACE_S = 0.0
-DEFAULT_GADGET_RECOVERY_STABLE_S = 3.0
+DEFAULT_GADGET_RECOVERY_STABLE_S = 10.0
 DEFAULT_STATE_POLL_S = 0.2
 DEFAULT_FALLBACK_CONNECT_WAIT_S = 5.0
 EVENT_BUFFER_ITEMS = 512
@@ -95,6 +95,7 @@ class DualMuseClient:
         self._channel_reason = "primary"
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
+        self._event_space = asyncio.Event()
         self._events_claimed = False
         self._primary_down_since: Optional[float] = None
         self._primary_connected_since: Optional[float] = None
@@ -210,6 +211,9 @@ class DualMuseClient:
         error_name = getattr(self._primary, "last_error", None)
         return isinstance(error_name, str) and error_name in AUTH_FAILURE_NAMES
 
+    def _primary_starting(self) -> bool:
+        return str(getattr(self._primary, "status", "")).lower() == "starting"
+
     def _switch_channel(self, channel: str, reason: str) -> None:
         if channel == self._active_channel:
             return
@@ -218,7 +222,8 @@ class DualMuseClient:
         self._channel_reason = reason
         message = (
             "Muse dual chat channel switched "
-            "(from=%s, to=%s, reason=%s, gadget_connected=%s, web_connected=%s)"
+            "(from=%s, to=%s, reason=%s, gadget_connected=%s, "
+            "web_connected=%s, purpose=chat)"
         )
         args = (
             previous,
@@ -254,7 +259,7 @@ class DualMuseClient:
                 self._primary_down_since = current
 
         if self._active_channel == GADGET_CHANNEL:
-            if fallback_up and not primary_up and same_vm:
+            if not primary_up and same_vm and not self._primary_starting():
                 down_for = current - (
                     self._primary_down_since
                     if self._primary_down_since is not None
@@ -274,16 +279,16 @@ class DualMuseClient:
             return
 
         if primary_up and same_vm:
-            if not fallback_up:
-                self._switch_channel(GADGET_CHANNEL, "web_unavailable")
-                return
             connected_for = current - (
                 self._primary_connected_since
                 if self._primary_connected_since is not None
                 else current
             )
             if connected_for >= self._gadget_recovery_stable_s:
-                self._switch_channel(GADGET_CHANNEL, "gadget_recovered")
+                self._switch_channel(
+                    GADGET_CHANNEL,
+                    "gadget_recovered" if fallback_up else "web_unavailable",
+                )
 
     async def wait_connected(self, timeout: Optional[float] = None) -> None:
         async def wait_loop() -> None:
@@ -298,6 +303,7 @@ class DualMuseClient:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        self._event_space.set()
         self._primary.stop()
         self._fallback.stop()
 
@@ -319,6 +325,14 @@ class DualMuseClient:
             async for event in iterator:
                 if self._stop.is_set():
                     break
+                while (
+                    len(queue) >= EVENT_BUFFER_ITEMS
+                    and not self._stop.is_set()
+                ):
+                    self._event_space.clear()
+                    await self._event_space.wait()
+                if self._stop.is_set():
+                    break
                 queue.append(
                     _BufferedEvent(
                         event=event,
@@ -332,7 +346,8 @@ class DualMuseClient:
             raise
         except Exception as exc:
             log.warning(
-                "Muse dual %s event loop ended unexpectedly (%s)",
+                "Muse dual event loop ended unexpectedly "
+                "(channel=%s, purpose=chat, error=%s)",
                 channel,
                 type(exc).__name__,
             )
@@ -343,8 +358,8 @@ class DualMuseClient:
             except (Exception, asyncio.CancelledError):
                 pass
 
-    @staticmethod
     def _discard_inactive_duplicates(
+        self,
         active_channel: str,
         primary_connected: bool,
         fallback_connected: bool,
@@ -353,6 +368,7 @@ class DualMuseClient:
     ) -> None:
         if not (primary_connected and fallback_connected):
             return
+        before = len(primary_events) + len(fallback_events)
         if active_channel == GADGET_CHANNEL:
             retained = [
                 item for item in fallback_events if not item.primary_connected
@@ -365,9 +381,11 @@ class DualMuseClient:
             ]
             primary_events.clear()
             primary_events.extend(retained)
+        if len(primary_events) + len(fallback_events) < before:
+            self._event_space.set()
 
-    @staticmethod
     def _next_buffered_event(
+        self,
         active_channel: str,
         primary_events: Deque[_BufferedEvent],
         fallback_events: Deque[_BufferedEvent],
@@ -402,6 +420,7 @@ class DualMuseClient:
             key=lambda candidate: candidate[0],
         )
         del queue[index]
+        self._event_space.set()
         return selected.event
 
     async def events(self) -> AsyncIterator[Dict[str, Any]]:
@@ -422,7 +441,8 @@ class DualMuseClient:
         ]
         log.info(
             "Muse dual chat failover active "
-            "(active=%s, failure_grace_s=%.1f, auth_grace_s=%.1f, recovery_stable_s=%.1f)",
+            "(purpose=chat, active=%s, failure_grace_s=%.1f, "
+            "auth_grace_s=%.1f, recovery_stable_s=%.1f)",
             self._active_channel,
             self._gadget_failure_grace_s,
             self._gadget_auth_grace_s,
@@ -478,6 +498,24 @@ class DualMuseClient:
         chosen_session = session_id or self._session_id()
         if chosen_session != self._session_id():
             raise MuseValidationError("session_id is fixed by MUSE_SESSION_ID")
+        return await self.send_message_to_session(
+            chosen_session,
+            text,
+            images,
+        )
+
+    async def send_message_to_session(
+        self,
+        session_id: str,
+        text: str,
+        images: Sequence[MuseImage] = (),
+    ) -> MuseAck:
+        if (
+            not isinstance(session_id, str)
+            or not session_id.strip()
+            or session_id != session_id.strip()
+        ):
+            raise MuseValidationError("session_id must not be empty or padded")
 
         self._sync_vm_binding()
         self._update_channel_state()
@@ -492,17 +530,21 @@ class DualMuseClient:
                     preferred_disconnected = True
                 continue
             try:
-                ack = await client.send_message(
-                    text,
-                    images,
-                    session_id=chosen_session,
-                )
+                sender = getattr(client, "send_message_to_session", None)
+                if callable(sender):
+                    ack = await sender(session_id, text, images)
+                else:
+                    ack = await client.send_message(
+                        text,
+                        images,
+                        session_id=session_id,
+                    )
             except MuseValidationError:
                 raise
             except MuseSendUncertain as exc:
                 log.warning(
                     "Muse chat send result "
-                    "(channel=%s, result=uncertain, error=%s)",
+                    "(channel=%s, result=uncertain, error=%s, purpose=chat)",
                     channel,
                     type(exc).__name__,
                 )
@@ -519,17 +561,20 @@ class DualMuseClient:
                 log.warning(
                     "Muse chat send fallback result "
                     "(preferred=%s, channel=%s, result=failed, "
-                    "reason=%s, error=%s)",
+                    "reason=%s, error=%s, purpose=chat)",
                     preferred,
                     channel,
                     reason,
                     type(exc).__name__,
                 )
                 raise
+            if isinstance(ack, MuseAck):
+                ack = replace(ack, channel=channel)
 
             if channel == preferred:
                 log.info(
-                    "Muse chat send result (channel=%s, result=ok)",
+                    "Muse chat send result "
+                    "(channel=%s, result=ok, purpose=chat)",
                     channel,
                 )
             else:
@@ -540,7 +585,8 @@ class DualMuseClient:
                 )
                 log.warning(
                     "Muse chat send fallback result "
-                    "(preferred=%s, channel=%s, result=ok, reason=%s)",
+                    "(preferred=%s, channel=%s, result=ok, reason=%s, "
+                    "purpose=chat)",
                     preferred,
                     channel,
                     reason,
@@ -596,7 +642,8 @@ class DualMuseClient:
             )
             log.info(
                 "Muse tunnel media delivered via cookie fallback "
-                "(status=200, primary_status=%s, primary_error=%s)",
+                "(channel=web, purpose=media, status=200, "
+                "primary_status=%s, primary_error=%s)",
                 _tunnel_status(primary_error)
                 if _tunnel_status(primary_error) is not None
                 else "none",
@@ -624,6 +671,8 @@ class DualMuseClient:
         ) from fallback_error
 
     def health(self) -> Mapping[str, Any]:
+        self._update_channel_state()
+
         def client_health(client: MuseClient) -> Dict[str, Any]:
             getter = getattr(client, "health", None)
             if not callable(getter):
@@ -657,6 +706,33 @@ class DualMuseClient:
             fallback_health.get("muse_auth_state", "unknown")
         )
         details["muse_chat_fallback_session"] = bool(self._fallback.connected)
+        details["muse_chat_primary_status"] = str(
+            primary_health.get("muse_status")
+            or getattr(self._primary, "status", "unknown")
+        )
+        details["muse_chat_primary_degraded"] = not self._primary.connected
+        details["muse_chat_primary_last_failure_stage"] = primary_health.get(
+            "muse_last_failure_stage"
+        )
+        details["muse_chat_primary_last_failure_status"] = primary_health.get(
+            "muse_last_failure_status"
+        )
+        details["muse_chat_primary_next_retry_s"] = primary_health.get(
+            "muse_next_retry_s"
+        )
+        details["muse_chat_fallback_status"] = str(
+            fallback_health.get("muse_status")
+            or getattr(self._fallback, "status", "unknown")
+        )
+        details["muse_chat_fallback_last_failure_stage"] = fallback_health.get(
+            "muse_last_failure_stage"
+        )
+        details["muse_chat_fallback_last_failure_status"] = fallback_health.get(
+            "muse_last_failure_status"
+        )
+        details["muse_chat_fallback_next_retry_s"] = fallback_health.get(
+            "muse_next_retry_s"
+        )
         for source_key, target_key in (
             ("muse_web_last_keepalive_at", "muse_chat_fallback_last_keepalive_at"),
             ("muse_web_retry_delay_s", "muse_chat_fallback_retry_delay_s"),

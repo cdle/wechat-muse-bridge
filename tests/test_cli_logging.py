@@ -5,6 +5,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from wechat_muse_bridge.cli import main
 from wechat_muse_bridge.config import Settings
 from wechat_muse_bridge.logging_setup import configure_logging, debug_payload
@@ -46,6 +48,13 @@ def test_doctor_and_healthcheck(tmp_path: Path, monkeypatch, capsys) -> None:
     assert "Muse 凭据：不可用" in dual_output
     assert "Muse 网页 cookies：缺失" in dual_output
 
+    fake_mcp_token = "gvwbkid-mcp-doctor-must-not-print"
+    monkeypatch.setenv("MCP_TOKEN", fake_mcp_token)
+    assert main(["doctor"]) == 0
+    mcp_output = capsys.readouterr().out
+    assert "MCP：开启" in mcp_output
+    assert fake_mcp_token not in mcp_output
+
 
 def test_run_refuses_missing_owner_whitelist(tmp_path: Path, monkeypatch) -> None:
     for key, value in base_env(tmp_path).items():
@@ -75,6 +84,22 @@ def test_stream_flush_defaults_and_validation(tmp_path: Path) -> None:
         assert "stream flush settings" in str(exc)
     else:
         raise AssertionError("invalid stream flush settings were accepted")
+
+
+def test_pending_queue_limit_defaults_and_validation(tmp_path: Path) -> None:
+    env = base_env(tmp_path)
+    settings = Settings.from_env(env)
+    assert settings.max_queue_pending == 2000
+
+    bounded = dict(env)
+    bounded["MAX_QUEUE_PENDING"] = "50"
+    assert Settings.from_env(bounded).max_queue_pending == 50
+
+    for invalid_value in ("0", "100001", "not-a-number"):
+        invalid = dict(env)
+        invalid["MAX_QUEUE_PENDING"] = invalid_value
+        with pytest.raises(ValueError):
+            Settings.from_env(invalid)
 
 
 def test_debug_payload_is_separate_and_private(tmp_path: Path) -> None:

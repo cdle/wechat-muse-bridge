@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ipaddress
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 from urllib.parse import urlsplit
@@ -85,6 +86,26 @@ def _validate_loopback(host: str) -> str:
     return str(address)
 
 
+def _validate_mcp_host(host: str) -> str:
+    normalized = host.strip()
+    if not normalized:
+        raise ValueError("MCP_HOST must not be empty")
+    if normalized == "localhost":
+        return normalized
+    try:
+        return str(ipaddress.ip_address(normalized))
+    except ValueError:
+        pass
+    if len(normalized) > 253 or not re.fullmatch(
+        r"(?=.{1,253}(?:\.)?$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+        r"[A-Za-z0-9])?)(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+        r"[A-Za-z0-9])?)*\.?",
+        normalized,
+    ):
+        raise ValueError("MCP_HOST must be an IP address or hostname")
+    return normalized.lower()
+
+
 @dataclass(frozen=True)
 class Settings:
     state_dir: Path
@@ -108,6 +129,7 @@ class Settings:
     stt_model_path: Optional[Path]
     stt_language: Optional[str]
     file_allowed_dirs: tuple[Path, ...]
+    max_queue_pending: int = 2000
     reconnect_base_s: float = 2.0
     reconnect_max_s: float = 60.0
     healthy_session_s: float = 30.0
@@ -120,10 +142,25 @@ class Settings:
     muse_web_cookie_file: Path = Path("/data/cookies-muse.txt")
     muse_web_keepalive_s: float = 600.0
     dual_chat_fallback: bool = True
+    dual_gadget_failure_grace_s: float = 0.0
+    dual_gadget_recovery_stable_s: float = 10.0
     device_tools_enabled: bool = False
     device_tools_workdir: Optional[Path] = None
     device_tools_timeout_ms: int = DEFAULT_DEVICE_TOOL_TIMEOUT_MS
     device_tools_output_bytes: int = MAX_DEVICE_TOOL_OUTPUT_BYTES
+    mcp_token: str = field(default="", repr=False, compare=False)
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8766
+    mcp_max_body_bytes: int = 64 * 1024
+    mcp_max_text_chars: int = 8000
+    mcp_max_concurrency: int = 4
+    mcp_rate_limit_per_minute: int = 30
+    mcp_request_timeout_s: float = 15.0
+    mcp_max_records: int = 5000
+    mcp_record_ttl_s: float = 7 * 24 * 3600
+    mcp_max_delivery_attempts: int = 100
+    mcp_batch_max_messages: int = 50
+    mcp_batch_max_chars: int = 32000
 
     @property
     def wechat_dir(self) -> Path:
@@ -158,6 +195,19 @@ class Settings:
     @property
     def uses_muse_web(self) -> bool:
         return self.muse_backend in {"web", "dual"}
+
+    @property
+    def mcp_enabled(self) -> bool:
+        return bool(self.mcp_token and self.mcp_port != 0)
+
+    @property
+    def mcp_loopback_only(self) -> bool:
+        if self.mcp_host == "localhost":
+            return True
+        try:
+            return ipaddress.ip_address(self.mcp_host).is_loopback
+        except ValueError:
+            return False
 
     def ensure_directories(self) -> None:
         for path in (
@@ -209,6 +259,9 @@ class Settings:
         max_text = _env_int(values, "MAX_EXTRACTED_TEXT_CHARS", 500)
         if min(max_inbound, max_download, max_outbound, max_text) <= 0:
             raise ValueError("media size and text limits must be positive")
+        max_queue_pending = _env_int(values, "MAX_QUEUE_PENDING", 2000)
+        if not 1 <= max_queue_pending <= 100000:
+            raise ValueError("MAX_QUEUE_PENDING must be between 1 and 100000")
         typing_interval = _env_float(values, "TYPING_INTERVAL_S", 10.0)
         typing_timeout = _env_float(values, "TYPING_IDLE_TIMEOUT_S", 1800.0)
         if typing_interval <= 0 or typing_timeout <= 0:
@@ -242,6 +295,23 @@ class Settings:
         if muse_web_keepalive_s < 0:
             raise ValueError("MUSE_WEB_KEEPALIVE_S must not be negative")
         dual_chat_fallback = _env_bool(values, "DUAL_CHAT_FALLBACK", True)
+        dual_failure_grace = _env_float(
+            values,
+            "DUAL_GADGET_FAILURE_GRACE_S",
+            0.0,
+        )
+        dual_recovery_stable = _env_float(
+            values,
+            "DUAL_GADGET_RECOVERY_STABLE_S",
+            10.0,
+        )
+        if (
+            not 0.0 <= dual_failure_grace <= 3600.0
+            or not 0.0 <= dual_recovery_stable <= 3600.0
+        ):
+            raise ValueError(
+                "dual gadget grace intervals must be between 0 and 3600 seconds"
+            )
         device_tools_enabled = _env_bool(values, "DEVICE_TOOLS", False)
         device_workdir_raw = values.get("DEVICE_TOOLS_WORKDIR", "").strip()
         device_workdir = (
@@ -270,6 +340,81 @@ class Settings:
                 "DEVICE_TOOLS_OUTPUT_BYTES must be "
                 f"1..{MAX_DEVICE_TOOL_OUTPUT_BYTES}"
             )
+        mcp_token = values.get("MCP_TOKEN", "").strip()
+        if len(mcp_token.encode("utf-8")) > 4096 or any(
+            ord(character) < 0x21 or ord(character) > 0x7E
+            for character in mcp_token
+        ):
+            raise ValueError(
+                "MCP_TOKEN must be printable ASCII without whitespace and at most 4096 bytes"
+            )
+        mcp_host = _validate_mcp_host(values.get("MCP_HOST", "127.0.0.1"))
+        mcp_port = _env_int(values, "MCP_PORT", 8766)
+        if not 0 <= mcp_port <= 65535:
+            raise ValueError("MCP_PORT must be between 0 and 65535")
+        if mcp_token and mcp_port and push_port and mcp_port == push_port:
+            raise ValueError("MCP_PORT must differ from PUSH_PORT")
+        mcp_max_body = _env_int(values, "MCP_MAX_BODY_BYTES", 64 * 1024)
+        if not 1024 <= mcp_max_body <= 4 * 1024 * 1024:
+            raise ValueError("MCP_MAX_BODY_BYTES must be between 1024 and 4194304")
+        mcp_max_text = _env_int(values, "MCP_MAX_TEXT_CHARS", 8000)
+        if not 1 <= mcp_max_text <= 100000:
+            raise ValueError("MCP_MAX_TEXT_CHARS must be between 1 and 100000")
+        mcp_max_concurrency = _env_int(values, "MCP_MAX_CONCURRENCY", 4)
+        if not 1 <= mcp_max_concurrency <= 64:
+            raise ValueError("MCP_MAX_CONCURRENCY must be between 1 and 64")
+        mcp_rate_limit = _env_int(values, "MCP_RATE_LIMIT_PER_MINUTE", 30)
+        if not 1 <= mcp_rate_limit <= 10000:
+            raise ValueError(
+                "MCP_RATE_LIMIT_PER_MINUTE must be between 1 and 10000"
+            )
+        mcp_request_timeout = _env_float(
+            values,
+            "MCP_REQUEST_TIMEOUT_S",
+            15.0,
+        )
+        if not 0.25 <= mcp_request_timeout <= 120.0:
+            raise ValueError("MCP_REQUEST_TIMEOUT_S must be between 0.25 and 120")
+        mcp_max_records = _env_int(values, "MCP_MAX_RECORDS", 5000)
+        if not 1 <= mcp_max_records <= 100000:
+            raise ValueError("MCP_MAX_RECORDS must be between 1 and 100000")
+        mcp_record_ttl = _env_float(
+            values,
+            "MCP_RECORD_TTL_S",
+            7 * 24 * 3600,
+        )
+        if not 60.0 <= mcp_record_ttl <= 365 * 24 * 3600:
+            raise ValueError(
+                "MCP_RECORD_TTL_S must be between 60 and 31536000"
+            )
+        mcp_max_attempts = _env_int(
+            values,
+            "MCP_MAX_DELIVERY_ATTEMPTS",
+            100,
+        )
+        if not 1 <= mcp_max_attempts <= 10000:
+            raise ValueError(
+                "MCP_MAX_DELIVERY_ATTEMPTS must be between 1 and 10000"
+            )
+        mcp_batch_max_messages = _env_int(
+            values,
+            "MCP_BATCH_MAX_MESSAGES",
+            50,
+        )
+        if not 1 <= mcp_batch_max_messages <= 1000:
+            raise ValueError(
+                "MCP_BATCH_MAX_MESSAGES must be between 1 and 1000"
+            )
+        mcp_batch_max_chars = _env_int(
+            values,
+            "MCP_BATCH_MAX_CHARS",
+            32000,
+        )
+        if not mcp_max_text <= mcp_batch_max_chars <= 500000:
+            raise ValueError(
+                "MCP_BATCH_MAX_CHARS must be between MCP_MAX_TEXT_CHARS "
+                "and 500000"
+            )
         if (
             stream_delay <= 0
             or stream_min_chars < 1
@@ -295,6 +440,7 @@ class Settings:
             max_download_bytes=max_download,
             max_outbound_file_bytes=max_outbound,
             max_extracted_text_chars=max_text,
+            max_queue_pending=max_queue_pending,
             stt_enabled=_env_bool(values, "STT_ENABLED", False),
             stt_model_path=stt_path,
             stt_language=(values.get("STT_LANGUAGE", "").strip() or None),
@@ -308,9 +454,24 @@ class Settings:
             muse_web_cookie_file=muse_web_cookie_file,
             muse_web_keepalive_s=muse_web_keepalive_s,
             dual_chat_fallback=dual_chat_fallback,
+            dual_gadget_failure_grace_s=dual_failure_grace,
+            dual_gadget_recovery_stable_s=dual_recovery_stable,
             device_tools_enabled=device_tools_enabled,
             device_tools_workdir=device_workdir,
             device_tools_timeout_ms=device_timeout_ms,
             device_tools_output_bytes=device_output_bytes,
+            mcp_token=mcp_token,
+            mcp_host=mcp_host,
+            mcp_port=mcp_port,
+            mcp_max_body_bytes=mcp_max_body,
+            mcp_max_text_chars=mcp_max_text,
+            mcp_max_concurrency=mcp_max_concurrency,
+            mcp_rate_limit_per_minute=mcp_rate_limit,
+            mcp_request_timeout_s=mcp_request_timeout,
+            mcp_max_records=mcp_max_records,
+            mcp_record_ttl_s=mcp_record_ttl,
+            mcp_max_delivery_attempts=mcp_max_attempts,
+            mcp_batch_max_messages=mcp_batch_max_messages,
+            mcp_batch_max_chars=mcp_batch_max_chars,
         )
 

@@ -23,6 +23,32 @@ by Tencent or Meta. Muse web endpoints and WeChat iLink behavior can change.
 > Never commit, paste, publish, or share these files or values. This repository
 > contains no real credentials.
 
+## Stability principles
+
+This is an open-source project, so stability comes before new features:
+
+- **No silent loss:** when both Muse identities are unavailable, accepted
+  WeChat messages stay on disk. The pending queue is bounded
+  (`MAX_QUEUE_PENDING`, default 2000); at the limit the bridge pauses
+  `getupdates`, rolls back the uncommitted cursor, and waits for capacity
+  instead of dropping a batch. In-memory and persistent idempotency stores are
+  also bounded. Dual-subscription buffers apply backpressure to their reader
+  when full instead of evicting the oldest event.
+- **No duplicate execution:** delivery claims are persisted before network I/O.
+  A rejected or definitely-unsent request may use the other dual channel; an
+  uncertain acknowledgement never triggers an automatic resend.
+- **No avoidable flapping:** gadget failure switches chat to cookie immediately,
+  while switch-back requires a stable recovery window (default 10 seconds).
+  Reconnect and retry loops use exponential backoff with a finite maximum.
+- **Observable and reversible:** `/health` exposes the active channel, per
+  channel failure stage/status and retry delay, queue limits/counts, backpressure,
+  ambiguous deliveries, and outbound backlog. Logs contain safe state fields,
+  never message bodies or credentials, and use a bounded rotating file
+  (5 MiB × 5); backpressure/switch messages log on transitions rather than every
+  poll. `DUAL_CHAT_FALLBACK=off` is the rollback
+  switch for dual chat failover; `STREAM_EARLY_SEND_ENABLED=off` and
+  `DEVICE_TOOLS=off` remain conservative defaults.
+
 ## Quick start: web cookies mode (no Bluetooth)
 
 This is the shortest path for a new user. It needs Docker and a browser session
@@ -168,6 +194,15 @@ keeps a 600-second session refresh loop. It writes rotated cookies atomically to
 the configured file with mode `0600`. Only one bridge process should write a
 given cookie file.
 
+During a tunnel outage the web fallback performs a fresh `/api/session`
+discovery on every reconnect, so the server may rotate `hatch_vml` roughly once
+per reconnect backoff (for example every 60 seconds) rather than once per 600
+seconds. These rotations are expected, serialized by the bridge, and written
+atomically; they do not by themselves damage the longer-lived session cookie.
+A rotation that removes `hatch_sess`, fails to write, or changes
+`muse_auth_state` is a real failure and is logged with its purpose and cookie
+names.
+
 Important log signals:
 
 - `Muse web cookies rotated (updated=..., removed=...); updated_names=...
@@ -221,8 +256,8 @@ Modules:
 - `muse_client.py`: unified Muse session interface, fixed-session sends, NDJSON
   event decoding, reconnect backoff, Noise tunnel media, and the gadget backend.
 - `dual_client.py`: gadget-primary chat selection, cookie send/event failover,
-  switch hysteresis, cross-channel tunnel media fallback, and deduplicated
-  active-channel event delivery.
+  immediate switch when gadget disconnects, cross-channel tunnel media
+  fallback, and deduplicated active-channel event delivery.
 - `muse_web.py`: Netscape cookie parsing, `muse.ai` account/VM discovery,
   `/api/hatch/token` and notary flow, `hatch-web` Noise identity, cookie
   keepalive/rotation, and the optional media fallback session.
@@ -239,6 +274,47 @@ Modules:
 - `push_server.py`: loopback-only `/health` and `/push`.
 - `pairing.py`: BlueZ/D-Bus pairing wrapper around the pinned official
   `musegadget` SDK.
+
+### Tunnel diagnostics and VM wake
+
+Every reconnect performs a fresh VM discovery; the bridge does not cache a VM
+ID or endpoint across retries. The web backend also retains the discovered
+`vm_state` for diagnostics and proactively asks Muse to wake a VM whose state
+is neither `RUNNING` nor `DISABLED`.
+
+A WebSocket/Noise upgrade failure is logged with a fixed, non-secret shape:
+
+```text
+Muse transport startup failed (backend=web, phase=websocket_upgrade,
+host=hatch.metaaivm.com, path=/v1/noise, status=502, outcome=unreachable,
+error=InvalidStatus, elapsed_ms=..., discovery_age_ms=..., vm_state=...,
+id_prefix=..., wake=...)
+```
+
+`phase=websocket_upgrade` with an HTTP status means the hatch gateway answered
+the upgrade request; `phase=proxy_connect` and `error=InvalidProxyStatus`
+identify an HTTP-proxy CONNECT rejection instead. For gadget sessions the
+pinned SDK reports the exact HTTP code in its `could not reach the VM: HTTP
+502` line and returns `Outcome.UNREACHABLE`; the bridge adds phase, host, path,
+elapsed time, discovery freshness, redacted VM prefix, and wake state without
+logging the full VM ID, query string, token, or cookie.
+
+Connection logs identify the role explicitly: `channel=gadget|web` and
+`purpose=chat|media`. A chat fallback attempt emits
+`Muse web selected VM (... purpose=chat)` / `Muse transport startup failed
+(... purpose=chat)`, while the separate media-only fallback emits
+`Muse web selected VM (... purpose=media)` and, on failure,
+`Muse media tunnel session failed (channel=web, purpose=media, phase=...,
+status=...)`. This makes a chat fallback attempt distinguishable from a media
+tunnel or keepalive failure.
+
+On an unreachable tunnel (`502`, `503`, or `504`), the bridge performs a
+best-effort, rate-limited wake: gadget uses `/vm/wake`, while web uses
+`/api/hatch/vm/wake`. There is a 30-second global floor, a 10-minute hold after
+401/403/404, and Retry-After handling up to one hour for 429/503. Wake errors
+never change device or cookie authentication state. The wake is only an
+attempt; if the upstream edge route remains broken, the normal reconnect
+backoff, dual fallback, and durable queue behavior remain in effect.
 
 ## Muse modes
 
@@ -292,25 +368,48 @@ Chat failover works as follows:
 - If gadget is disconnected, fails authentication, or explicitly rejects a
   send as not delivered, the bridge sends the message through the cookie
   `hatch-web` session. Images use the same cookie `/chat/stream` path.
-- A gadget outage causes subscription events to move to the cookie channel
-  immediately for authentication failures and after 5 seconds otherwise.
-  This tolerates a single reconnect cycle that heals within a few seconds.
-  Once gadget remains connected through `/chat/subscribe` for 3 seconds, the
-  active channel switches back to gadget.
+- As soon as gadget is not connected (including a 502/503/504 tunnel failure),
+  the active chat channel becomes `web` immediately—no failure grace period
+  and no inbound message is needed to trigger the switch. Even while the
+  cookie session is still reconnecting, health reports `muse_chat_channel=web`
+  with `muse_chat_fallback_degraded=true`; once the cookie Noise session
+  connects, sends, subscriptions, replies, and typing events use it without
+  waiting for gadget. A gadget session that is still in its initial `starting`
+  state does not trigger a switch. When gadget reconnects and both channels
+  stay on the same VM, the active channel returns to gadget only after gadget
+  has remained connected for `DUAL_GADGET_RECOVERY_STABLE_S` (default 10
+  seconds). This hysteresis prevents a single reconnect blip from flapping the
+  subscription back and forth. During that window sends can still use a healthy
+  gadget connection when the preferred cookie connection is unavailable.
 - The bridge keeps the cookie session as a standby subscription so failover
   and recovery do not wait for a fresh Noise handshake or lose replies. Events
   received by the standby while the preferred channel was disconnected are
   still drained promptly, while duplicates from overlapping subscriptions are
   discarded. A persisted `outbound_seen` claim on the assistant reply/message
-  ID prevents a reply seen during the switch window from being delivered twice.
+  ID (`assistant:<id>`, 2000-record bound) prevents a reply seen during the
+  switch window or after a container restart from being delivered twice.
+  Delivery state moves through `claimed`/`sending`/`sent`/`ambiguous`; an
+  interrupted in-flight reply is marked `ambiguous` on restart, logged, and is
+  never automatically resent.
 - A send whose result is uncertain—for example a timeout after the request
   started but before its acknowledgement arrived—is **never** retried through
   the other channel. The `/chat/stream` protocol has no documented idempotency
   key, so blindly retrying could create two user messages. The existing
-  ambiguous-delivery marking and notice apply instead.
+  ambiguous-delivery marking and notice apply instead. Inbound delivery is
+  recorded persistently in `wechat/inbound_delivered.json` (latest 5000 IDs)
+  after a Muse ack; `queue/pending` and `queue/ambiguous` are keyed by the same
+  WeChat message ID, and startup reconciles a delivered ID if the process died
+  between ack recording and queue cleanup. If a server message ID is missing,
+  the bridge derives a deterministic `fallback-<sha256>` ID from sender,
+  message content, and a 60-second time window; identical content from the same
+  sender inside that window can collide (the documented trade-off for avoiding
+  duplicate execution). Ambiguous queue records are capped at 2000 (oldest
+  pruned at runtime and again at startup); replay of evicted very old records is the explicit
+  retention trade-off.
 - If the VM itself is unavailable to both identities, `connected` remains
   false and the durable inbox keeps one pending copy. When either channel
-  recovers, the message is sent once.
+  recovers, the message is sent once. Switching gadget→web→gadget or repeated
+  502 cycles does not create a second inbound item or a second reply send.
 - Cookie expiry or rejection only disables the fallback channel and is shown
   in health/logs; it does not change the gadget primary connection. App-started
   replies remain available whenever either subscription is healthy, including
@@ -339,17 +438,21 @@ Health exposes `muse_chat_channel` (`gadget` or `web`),
 `muse_chat_channel_reason`, `muse_chat_fallback_active`, and separate fallback
 degradation/auth fields. Switch and send-fallback logs contain only channel,
 reason, result, and exception type—never message text, cookies, or tokens.
+Connection logs include `channel=gadget|web` and `purpose=chat|media`, so a
+chat-fallback attempt is distinguishable from the media-only fallback session;
+failures also include `phase`, fixed host/path, status or outcome, and elapsed
+time.
 
 ### Mode comparison
 
 | Item | `gadget` | `web` | `dual` |
 |---|---|---|---|
 | Prerequisites | BlueZ/Bluetooth and Muse app pairing | Browser sign-in and cookies file | Both |
-| Messaging/subscriptions | Gadget | `hatch-web` | Gadget; cookie fallback after outage |
+| Messaging/subscriptions | Gadget | `hatch-web` | Gadget; immediate cookie takeover when gadget drops |
 | Generated media | Gadget Noise tunnel | Cookie Noise tunnel | Gadget first, same-VM cookie fallback |
 | Device tools | Opt-in (`DEVICE_TOOLS=on`) | Never | Opt-in through the gadget primary |
-| Cookie rotation | Not used | Every 600 seconds | Every 600 seconds in fallback backend |
-| Failure mode | Re-pair after device removal | Main backend degrades when cookies expire | Gadget failure uses cookie; both down queues inbound; cookie failure only disables fallback |
+| Cookie rotation | Not used | Keepalive every 600 seconds; reconnect discovery may rotate `hatch_vml` | Same, in the fallback backend |
+| Failure mode | Re-pair after device removal | Main backend degrades when cookies expire | Gadget drop selects cookie immediately; both down queues one copy; cookie failure only disables fallback |
 | Credential risk | Device pairing state | Cookies grant full account access | Both secrets must be protected |
 
 ## Device tools (gadget and dual only)
@@ -418,6 +521,8 @@ All runtime settings come from environment variables.
 | `MUSE_CREDENTIALS_DIR` | `$BRIDGE_STATE_DIR/muse` | Gadget `identity.json`, `pairing.json`, `sdk_token` |
 | `MUSE_BACKEND` | `gadget` | `gadget`, `web`, or `dual` |
 | `DUAL_CHAT_FALLBACK` | `on` | Dual only: cookie fallback for chat/subscriptions; ignored by `gadget` and `web` |
+| `DUAL_GADGET_FAILURE_GRACE_S` | `0` | Dual only: delay before switching away from an unavailable gadget; `0` keeps 502 failover immediate |
+| `DUAL_GADGET_RECOVERY_STABLE_S` | `10` | Dual only: continuous gadget uptime required before switching back |
 | `MUSE_SESSION_ID` | none | **Required** fixed Muse conversation ID |
 | `MUSE_VM_ID` | empty | Optional VM ID filter; otherwise default/first VM |
 | `MUSE_WEB_COOKIE_FILE` | `/data/cookies-muse.txt` | Netscape cookies for `web` or `dual` |
@@ -431,6 +536,19 @@ All runtime settings come from environment variables.
 | `WECHAT_CDN_BASE_URL` | `https://novac2c.cdn.weixin.qq.com/c2c` | iLink CDN base URL |
 | `PUSH_HOST` | `127.0.0.1` | Loopback host for `/health` and `/push` only |
 | `PUSH_PORT` | `8765` | Local HTTP port; `0` disables the server |
+| `MCP_TOKEN` | empty | Bearer token for `/mcp`; empty disables the MCP server (fail closed) |
+| `MCP_HOST` | `127.0.0.1` | MCP bind host; change explicitly for LAN or container publishing |
+| `MCP_PORT` | `8766` | Independent MCP HTTP port; `0` disables it and must differ from `PUSH_PORT` |
+| `MCP_MAX_BODY_BYTES` | `65536` | Maximum MCP request body size |
+| `MCP_MAX_TEXT_CHARS` | `8000` | Maximum Unicode characters in `send_message.text` |
+| `MCP_MAX_CONCURRENCY` | `4` | Maximum simultaneous authenticated MCP requests |
+| `MCP_RATE_LIMIT_PER_MINUTE` | `30` | Authenticated MCP request limit per minute |
+| `MCP_REQUEST_TIMEOUT_S` | `15` | Maximum wait for a delivery acknowledgement before returning `queued` |
+| `MCP_MAX_RECORDS` | `5000` | Hard bound for each persistent MCP delivery, batch, and batch-window store |
+| `MCP_RECORD_TTL_S` | `604800` | Retention for completed MCP delivery/batch records before bounded cleanup |
+| `MCP_MAX_DELIVERY_ATTEMPTS` | `100` | Retry limit for known-undelivered channel rejections |
+| `MCP_BATCH_MAX_MESSAGES` | `50` | Maximum messages merged into one pending batch before immediate flush |
+| `MCP_BATCH_MAX_CHARS` | `32000` | Maximum joined batch length before immediate flush; must be at least `MCP_MAX_TEXT_CHARS` |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
 | `BRIDGE_DEBUG` | `0` | Write full message debug data to the separate `0600` debug log |
 | `TYPING_INTERVAL_S` | `10` | Typing renewal interval |
@@ -444,6 +562,7 @@ All runtime settings come from environment variables.
 | `MAX_DOWNLOAD_BYTES` | `104857600` | Image/voice/video download limit |
 | `MAX_OUTBOUND_FILE_BYTES` | `104857600` | Outbound media size limit |
 | `MAX_EXTRACTED_TEXT_CHARS` | `500` | Retained compatibility setting; inbound excerpts are not injected |
+| `MAX_QUEUE_PENDING` | `2000` | Hard bound for durable pending messages; full queue pauses polling without discarding |
 | `WECHAT_FILE_ALLOWED_DIRS` | empty | Extra outbound file roots, separated by `os.pathsep` |
 | `STT_ENABLED` | `0` | Reserved local Whisper switch; inbound messages are not rewritten by it |
 | `STT_MODEL_PATH` | empty | Local `faster-whisper` model directory |
@@ -552,9 +671,260 @@ Responses:
   the API does not retry automatically.
 
 `GET http://127.0.0.1:8765/health` reports queue, Muse, cookie-fallback, and typing
-state. The process also writes `/data/heartbeat.json` atomically every 15
-seconds; `wechat-muse-bridge healthcheck --max-age 90` is used by the image
-health check.
+state. Its bounded-queue fields include `queue_pending`,
+`queue_pending_limit`, `queue_pending_remaining`, `queue_backpressure`,
+`queue_ambiguous`, `outbound_queue`, and their limits. Network diagnostics
+include `last_safe_error`, per-channel `last_failure_stage`,
+`last_failure_status`, and `next_retry_s`. MCP fields include
+`mcp_server_enabled`, `mcp_server_status`, `mcp_delivery_queued`,
+`mcp_delivery_sending`, `mcp_delivery_delivered`, `mcp_delivery_ambiguous`,
+and their configured limit/remaining count. The process also writes
+`/data/heartbeat.json` atomically every 15 seconds;
+`wechat-muse-bridge healthcheck --max-age 90` is used by the image health
+check.
+
+## MCP server: direct Muse sends
+
+The bridge can run a small MCP server so an external MCP client can send text
+directly into a Muse conversation without going through WeChat. It is disabled
+unless `MCP_TOKEN` is non-empty; an empty token or `MCP_PORT=0` means no MCP
+listener is started, and the bridge logs the reason.
+
+The endpoint is stateless Streamable HTTP at `POST /mcp`. It returns ordinary
+JSON responses (no server-initiated SSE stream) and supports the initialize
+handshake plus `tools/list` and `tools/call` for protocol versions `2024-11-05`,
+`2025-03-26`, `2025-06-18`, and `2025-11-25`. Resources, prompts, sampling,
+subscriptions, and SSE streaming are intentionally not implemented.
+
+### Tools and reply routing
+
+- `send_message` requires `text` and accepts optional `session_id` (UUID),
+  `idempotency_key`, `batch_quiet_seconds`, `batch_key`, and
+  `batch_max_wait_seconds`. Omitting `session_id` targets `MUSE_SESSION_ID`, the
+  same conversation used by WeChat. The tool sends only; it does not wait for
+  the assistant's reply.
+- `set_batch_window` changes the persistent quiet-period window for a
+  `(session_id, batch_key)` group without sending a message. `quiet_seconds`
+  is required; `session_id` and `batch_key` are optional.
+- `flush_batch` immediately merges and sends the pending batch for the default
+  or specified `session_id` and optional `batch_key`. It returns the delivery
+  result; an empty batch returns a successful `status: "empty"` result.
+- A message sent to the default WeChat session can have its subsequent assistant
+  reply forwarded to WeChat through the existing subscription and active-owner
+  rules. With multiple whitelisted owners and no active owner, the reply stays
+  in Muse until a whitelisted owner sends a WeChat message.
+- A different valid session UUID is sent through the same gadget/web channel
+  selection, but that conversation is not subscribed or forwarded to WeChat,
+  and its reply is not returned to the MCP caller.
+- `health` returns a sanitized summary consistent with `/health`, including
+  channel state, failure stages, queue counters, and MCP queue counts. VM IDs,
+  credentials, message content, and full session identifiers are excluded.
+
+Every accepted `send_message` call is first persisted under
+`$BRIDGE_STATE_DIR/mcp/deliveries/` with mode `0600`. A single background worker
+uses the existing gadget-primary/cookie-fallback send path. Results have
+`status` set to `delivered`, `queued`, or `ambiguous` and include `session_id`,
+`channel`, `message_id` when acknowledged, and `delivery_id`.
+
+- `delivered`: Muse acknowledged the send, including the actual `gadget` or
+  `web` channel used.
+- `queued`: the message is durably accepted because both channels are
+  unavailable or a known-undelivered rejection occurred. It is retried with
+  capped exponential backoff (`2` through `60` seconds) until acknowledged or
+  the retry limit is reached.
+- `ambiguous`: the send outcome is unknown, for example an acknowledgement was
+  lost, the process stopped in `sending`, or the state could not be persisted.
+  It is never automatically retried.
+
+Idempotency applies to `idempotency_key`: the same key with the same target and
+text returns the stored result without sending again; the same key with
+different content returns `idempotency_conflict`. Clients should always supply a
+stable key. A call without a key creates a new delivery each time, so a client
+must not blindly retry a timeout without one. Completed records discard the
+message text and retain only a content hash; records are bounded by
+`MCP_MAX_RECORDS` and expire after `MCP_RECORD_TTL_S`. A full record store
+rejects new messages instead of evicting ambiguous or queued records.
+
+### Quiet-period batching
+
+Messages are sent immediately by default. Each `(session_id, batch_key)` group
+has a persistent `quiet_seconds` setting whose initial value is `0`. The bridge
+therefore adds no implicit delay and never merges messages until a caller sets a
+positive window for that group:
+
+- `batch_quiet_seconds` on `send_message` is optional. If omitted, this message
+  uses the group's current setting. If supplied, the group setting is updated
+  and persisted first, then this message is handled under the new setting.
+  Passing `0` makes the group immediate. If a pending batch exists, the current
+  message is appended to it and the accumulated messages plus the current
+  message are sent as one combined message; they are not split into two sends.
+- Setting `1` through `3600` stores messages in a pending batch. Each new
+  message in the same batch resets the quiet deadline to its arrival time plus
+  the current group window. When the deadline passes, accumulated text is
+  merged in arrival order with exactly `\n\n` between message bodies; no
+  timestamps, numbering, or rewriting are added. A one-message batch is sent
+  unchanged.
+- `set_batch_window` updates only the group setting and sends no message.
+  Setting a smaller positive value recalculates the open batch deadline from
+  its latest message arrival time plus the new value and flushes immediately if
+  that deadline has already passed. Setting a larger value moves the quiet
+  deadline later, but it remains capped by the batch's first-message
+  `max_wait_deadline`. Setting `0` flushes only messages already accumulated;
+  an empty group succeeds as a no-op. Setting a positive value on an empty
+  group stores the setting for the next message.
+- A group setting remains in effect after its batch is sent. Call
+  `set_batch_window` with `0` (or pass `batch_quiet_seconds: 0` on a later
+  `send_message`) to restore immediate sends for subsequent messages.
+- Batches are isolated by `(session_id, batch_key)`. `batch_key` defaults to
+  the empty string, and different sessions or keys never merge.
+- `batch_max_wait_seconds` bounds a batch from its first message so continuous
+  traffic cannot postpone it forever. It accepts `1`–`86400`; when omitted the
+  default is three times `batch_quiet_seconds`, capped at `3600`. The value
+  from the first message remains the batch's maximum wait.
+- `MCP_BATCH_MAX_MESSAGES` (default `50`) and `MCP_BATCH_MAX_CHARS` (default
+  `32000`) flush a batch early when reached. If an incoming message would push
+  an existing batch over a limit, the existing batch is flushed first and the
+  new message starts a new batch.
+- For a group, immediate sends first hand pending batches to the ordered
+  delivery worker, oldest first. With an open batch, an explicit `0` on
+  `send_message` includes the current message in that single combined flush;
+  otherwise a message after a batch has already been closed is sent separately.
+  Different batch keys are unaffected.
+
+A batched call returns `status: "batched"` with `batch_id`, `message_count`,
+`total_chars`, `batch_state`, and Unix timestamps `expected_flush_at`,
+`quiet_deadline`, and `max_wait_deadline`. `expected_flush_at` is the earlier of
+the quiet deadline and maximum-wait deadline. Pending batches and each
+message's idempotency metadata are stored under
+`$BRIDGE_STATE_DIR/mcp/batches/`; persistent group window settings are stored
+under `$BRIDGE_STATE_DIR/mcp/batch_groups/`. After restart, both settings and
+deadlines are restored, expired deadlines are flushed promptly, and unexpired
+batches continue their remaining wait.
+
+Flushing uses the stable `batch_id` as the delivery idempotency key through the
+same gadget-primary/cookie-fallback queue. A crash before or after the delivery
+record is created cannot resend the batch: retry finds the same delivery by
+`batch_id`. An uncertain acknowledgement marks the whole batch `ambiguous` and
+never retries it. Each input message's `idempotency_key` remains idempotent:
+the same key, text, session, and batch key returns the original batch
+information without adding another message or resetting its quiet timer;
+different content or a different batch key returns `idempotency_conflict`.
+Closed batch files discard message text and retain only hashes/counts. Health
+summaries include `mcp_batches_pending`, open/flushing counts,
+`mcp_batches_next_flush_at`, and bounded-store counters.
+
+Example batched arguments for `send_message`:
+
+```json
+{
+  "text": "First part of a longer note",
+  "session_id": "00000000-0000-4000-8000-000000000000",
+  "idempotency_key": "note-2026-12-20-part-1",
+  "batch_quiet_seconds": 180,
+  "batch_key": "research-notes",
+  "batch_max_wait_seconds": 540
+}
+```
+
+To send that pending group immediately, call `tools/call` with:
+
+```json
+{
+  "name": "flush_batch",
+  "arguments": {
+    "session_id": "00000000-0000-4000-8000-000000000000",
+    "batch_key": "research-notes"
+  }
+}
+```
+
+To change only the persistent window for a group, use `set_batch_window`:
+
+```json
+{
+  "name": "set_batch_window",
+  "arguments": {
+    "session_id": "00000000-0000-4000-8000-000000000000",
+    "batch_key": "research-notes",
+    "quiet_seconds": 0
+  }
+}
+```
+
+This flushes the pending `research-notes` batch, sets its window to immediate,
+and leaves other groups unchanged. Passing `"batch_quiet_seconds": 0` in a later
+`send_message` performs the same window change and also combines that message
+with any pending batch in one send.
+
+### Enable and configure
+
+Use a long random token and keep the environment file private (`0600`):
+
+```dotenv
+MCP_TOKEN=replace-with-long-random-token
+MCP_HOST=127.0.0.1
+MCP_PORT=8766
+```
+
+`MCP_HOST=127.0.0.1` is the safe default for a client running on the same host
+or sharing the container network namespace. To serve a client outside a
+container, set `MCP_HOST=0.0.0.0` inside that container and publish only the
+needed interface, for example `-p 127.0.0.1:8766:8766`. For LAN access, bind
+explicitly to the intended LAN address and add network/firewall restrictions.
+Each bridge container should use its own token and a different host port when
+multiple bridges share one Docker host.
+
+Example MCP client configuration (field names vary slightly by client):
+
+```json
+{
+  "mcpServers": {
+    "wechat-muse-bridge": {
+      "type": "http",
+      "url": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer replace-with-long-random-token"
+      }
+    }
+  }
+}
+```
+
+Example direct tool call with curl:
+
+```sh
+curl -sS http://127.0.0.1:8766/mcp \
+  -H 'Authorization: Bearer replace-with-long-random-token' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-11-25' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "send_message",
+      "arguments": {
+        "text": "Message for Muse",
+        "idempotency_key": "caller-generated-stable-key"
+      }
+    }
+  }'
+```
+
+### MCP security
+
+`MCP_TOKEN` is a bearer credential: it grants permission to send messages to
+Muse sessions reachable by this bridge, not just to the default conversation.
+Never commit it, log it, reuse it across public services, or expose the plain
+HTTP listener to the public internet. There is no built-in TLS or user panel;
+if remote access is unavoidable, place the endpoint behind an authenticated TLS
+reverse proxy and restrict source networks. Missing or incorrect credentials
+return `401` without details. Requests are bounded by body/text size, a
+concurrency gate, and a per-minute rate limit. Audit logs contain only the tool
+name, target session suffix, result, and elapsed milliseconds—never the token,
+message text, or full session ID. Batch flush audit records contain only
+`batch_id`, message count, total character count, result, and elapsed time.
 
 ## Docker and ARM64 builds
 
@@ -662,6 +1032,16 @@ Tests do not contact real WeChat or Muse services. HTTP/CDN behavior uses
   them with your own account.
 - Replies that Muse never replays while the subscription is disconnected cannot
   be recovered. Replayed events are deduplicated by message ID.
+- Inbound/outbound idempotency records are intentionally bounded:
+  `inbound_delivered.json` and the poller `seen_ids.json` keep 5000 IDs each,
+  `outbound_seen.json` keeps 2000 reply/presentation records, and the ambiguous
+  queue keeps 2000 oldest-cleaned records. A replay evicted beyond those caps
+  can no longer be recognized. When WeChat omits a stable message ID, the
+  60-second fallback hash treats identical content from the same sender in the
+  same window as the same message.
+- The durable pending inbox also has a hard `MAX_QUEUE_PENDING` cap (default
+  2000). At capacity, polling pauses and its uncommitted cursor is retried;
+  new messages are not dropped, but delivery waits until pending work drains.
 - Generated media and `media/outbound/` are not deleted automatically. Monitor
   the state volume and clean old files according to your retention policy.
 - Images over 2 MiB are converted with Pillow; animated GIFs keep only the first

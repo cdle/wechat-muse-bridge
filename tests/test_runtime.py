@@ -18,7 +18,7 @@ from wechat_muse_bridge.bridge import (
 )
 from wechat_muse_bridge.config import Settings
 from wechat_muse_bridge.ilink_client import IlinkSession, PollCommit, PollFetch
-from wechat_muse_bridge.storage import atomic_write_json, read_json
+from wechat_muse_bridge.storage import InboxFull, atomic_write_json, read_json
 
 
 class FakeApi:
@@ -122,6 +122,7 @@ def runtime_settings(tmp_path: Path) -> Settings:
 async def test_run_service_wires_tasks_heartbeat_and_shutdown(
     tmp_path: Path,
     monkeypatch,
+    capsys,
 ) -> None:
     settings = runtime_settings(tmp_path)
     settings.ensure_directories()
@@ -147,6 +148,12 @@ async def test_run_service_wires_tasks_heartbeat_and_shutdown(
     assert isinstance(heartbeat, dict)
     assert heartbeat["muse_connected"] is True
     assert heartbeat["queue_pending"] == 0
+    assert heartbeat["mcp_server_enabled"] is False
+    assert heartbeat["mcp_server_status"] == "disabled_no_token"
+    assert heartbeat["mcp_delivery_queued"] == 0
+    assert heartbeat["mcp_batches_pending"] == 0
+    assert heartbeat["mcp_batches_next_flush_at"] is None
+    assert "MCP server disabled" in capsys.readouterr().err
     stop.set()
     assert await asyncio.wait_for(service, timeout=3.0) == 0
 
@@ -262,6 +269,91 @@ async def test_poll_loop_starts_next_fetch_before_processing_previous_batch(
     stop.set()
     release_second.set()
     await asyncio.wait_for(loop, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_pauses_before_prefetching_when_queue_has_no_capacity(
+    tmp_path: Path,
+) -> None:
+    settings = runtime_settings(tmp_path)
+    available = False
+
+    class BackpressurePoller:
+        def __init__(self) -> None:
+            self.fetch_count = 0
+            self.rollback_count = 0
+
+        async def fetch_once(self) -> PollFetch:
+            self.fetch_count += 1
+            if self.fetch_count == 2:
+                stop.set()
+            return PollFetch(
+                raw_messages=(
+                    [{"message_id": "m-waiting"}]
+                    if self.fetch_count == 1
+                    else []
+                ),
+                next_cursor="cursor-1",
+                poll_returned_at=time.monotonic(),
+            )
+
+        def has_capacity_for_fetch(self, fetch: PollFetch) -> bool:
+            del fetch
+            return available
+
+        def process_fetch(
+            self,
+            fetch: PollFetch,
+            owner_ids: Any,
+            *,
+            on_queued: Any = None,
+        ) -> PollCommit:
+            del owner_ids, on_queued
+            assert self.fetch_count == 1
+            if not available:
+                raise InboxFull("fixture queue full")
+            return PollCommit(poll_returned_at=fetch.poll_returned_at)
+
+        def rollback_uncommitted_cursor(self) -> None:
+            self.rollback_count += 1
+
+    class BackpressureInbox:
+        def has_capacity(self) -> bool:
+            nonlocal available
+            available = True
+            return True
+
+    class Coordinator:
+        wechat_logged_in = False
+        last_safe_error: str | None = None
+
+        def __init__(self) -> None:
+            self.inbox = BackpressureInbox()
+
+        def notify_incoming(
+            self,
+            entry: dict[str, Any],
+            *,
+            poll_return_at: float | None = None,
+        ) -> None:
+            del entry, poll_return_at
+
+    stop = asyncio.Event()
+    poller = BackpressurePoller()
+    coordinator = Coordinator()
+    await asyncio.wait_for(
+        runtime._poll_loop(
+            settings=settings,
+            poller=poller,  # type: ignore[arg-type]
+            ilink=object(),  # type: ignore[arg-type]
+            coordinator=coordinator,  # type: ignore[arg-type]
+            stop=stop,
+        ),
+        timeout=1.0,
+    )
+    assert poller.rollback_count == 1
+    assert poller.fetch_count == 2
+    assert coordinator.last_safe_error is None
 
 
 @pytest.mark.asyncio
